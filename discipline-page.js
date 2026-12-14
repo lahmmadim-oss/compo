@@ -8,7 +8,7 @@ import * as D from './discipline.js';
 import { lineChart } from './charts.js';
 import {
   state, $, $$, esc, num, inVal, ICON, section, segmented, stat, row, ring, lazyChart, drawOpenLazyCharts,
-  dialog, confirmDialog, toast, setTopbar, gearAction, render, saveSettings,
+  dialog, confirmDialog, toast, setTopbar, gearAction, render, saveSettings, reloadEntries,
 } from './app.js';
 
 const ICON_D = {
@@ -23,14 +23,7 @@ const pct = (v) => (isNum(v) ? `${s100(v)}<small> /100</small>` : '<span class="
 const disc = () => state.settings.discipline;
 
 // ------------------------------------------------------------- Modèle ----
-function weightAt(date) {
-  let best = null;
-  for (const e of state.model.sorted || sortEntries(state.entries)) {
-    if (!isNum(e.weight)) continue;
-    if (e.date <= date) best = e; else { if (!best) best = e; break; }
-  }
-  return best ? best.weight : null;
-}
+const weightAt = (date) => state.model.weightAt(date);
 
 function context() {
   const plan = activePlan(state.settings);
@@ -45,9 +38,20 @@ function context() {
   };
 }
 
+// Modèle mémorisé : recalculé seulement si les données, les statistiques,
+// le plan ou la date changent (navigation plus rapide).
+let memo = { key: null, model: null, stats: null, records: null, entries: null };
 export function discModel(records = state.stats) {
-  return D.buildDiscipline({ discipline: disc(), records, entries: state.entries, today: todayISO(), ...context() });
+  const today = todayISO();
+  if (records !== state.stats) return D.buildDiscipline({ discipline: disc(), records, entries: state.entries, today, ...context() });
+  const key = today + JSON.stringify(disc()) + JSON.stringify(activePlan(state.settings));
+  if (memo.key === key && memo.records === records && memo.entries === state.entries) return memo.model;
+  const model = D.buildDiscipline({ discipline: disc(), records, entries: state.entries, today, ...context() });
+  memo = { key, model, records, entries: state.entries };
+  return model;
 }
+const countsTxt = (c) => `${c.planned} prévu${c.planned > 1 ? 's' : ''} · ${c.done} réalisé${c.done > 1 ? 's' : ''} · ${c.missed} manqué${c.missed > 1 ? 's' : ''}${c.pending ? ` · ${c.pending} en cours` : ''}`;
+const hasProgram = (m) => m.stats.some((s) => s.schedule.mode !== 'optional');
 
 function goalProgress() {
   try {
@@ -107,9 +111,11 @@ export function renderDiscipline(root) {
       <div class="disc-hero-text">
         <span class="label">${cur ? (cur.date === today ? 'Score du jour' : `Dernier score · ${shortDate(cur.date)}`) : 'Score de discipline'}</span>
         ${cur ? `<b>${s100(cur.score)} / 100</b>
-          <span class="muted small">${fmt(cur.earned, 0)} / ${fmt(cur.max, 0)} points · ${cur.n} indicateur${cur.n > 1 ? 's' : ''} renseigné${cur.n > 1 ? 's' : ''} sur ${m.daily.filter((s) => s.scoring !== 'none').length}</span>
+          <span class="muted small">${fmt(cur.earned, 0)} / ${fmt(cur.max, 0)} points · ${countsTxt(cur.counts)}</span>
+          ${heroDelta(m, cur)}
           ${confidence(cur.n)}`
-        : `<b>Pas encore de score</b><span class="muted small">Renseigne au moins une statistique qui a un objectif. Ce qui n’est pas renseigné n’enlève jamais de points.</span>`}
+        : `<b>Pas encore de score</b><span class="muted small">${t.counts.pending ? `${countsTxt(t.counts)} : la journée est en cours, rien n’est encore pénalisé.` : 'Renseigne au moins une statistique qui a un objectif. Une statistique facultative non renseignée n’enlève jamais de points.'}</span>`}
+        ${cur && cur.date !== today && t.counts.planned ? `<span class="muted small">Aujourd’hui : ${countsTxt(t.counts)}</span>` : ''}
       </div>
     </div>
     <div class="disc-hero-actions">
@@ -118,9 +124,14 @@ export function renderDiscipline(root) {
     </div>
   </div>`;
 
-  const tiles = `<div class="stat-grid">
+  const wk = m.week(today);
+  const c7 = m.countsOver(7);
+  const tiles = `${hasProgram(m) ? '' : '<div class="banner">Aucune habitude n’est encore programmée : seules les statistiques renseignées comptent. Choisis pour chacune ses jours ou sa fréquence dans <a class="link" href="#dstats">Statistiques</a>.</div>'}
+  <div class="stat-grid">
     ${stat('Moyenne 7 jours', pct(m.avg7.value), m.avg7.n ? `${m.avg7.n} jour${m.avg7.n > 1 ? 's' : ''} suivi${m.avg7.n > 1 ? 's' : ''}` : 'aucun jour suivi')}
     ${stat('Moyenne 30 jours', pct(m.avg30.value), m.avg30.n ? `${m.avg30.n} jours suivis` : 'aucun jour suivi')}
+    ${stat('Score de la semaine', pct(wk.score), wk.counts.planned ? `${wk.counts.done}/${wk.counts.planned - wk.counts.pending} réalisés${wk.counts.pending ? ` · ${wk.counts.pending} en cours` : ''}` : 'aucun objectif prévu', `#dday/${today}`)}
+    ${stat('Objectifs sur 7 jours', c7.planned ? `${c7.done}<small> / ${c7.planned - c7.pending}</small>` : '<span class="muted">—</span>', c7.planned ? `réalisés · ${c7.missed} manqué${c7.missed > 1 ? 's' : ''}` : 'aucun objectif prévu')}
     ${stat('Meilleure série', m.streak.best ? `${m.streak.best}<small> j</small>` : '<span class="muted">—</span>', m.streak.best ? `en cours : ${m.streak.current} j · seuil ${m.threshold}` : `seuil : ${m.threshold}/100`)}
     ${stat('Statistiques suivies', `${active.length}`, `${scored.length} dans le score`, '#dstats')}
     ${stat('Meilleur score', m.best ? pct(m.best.score) : '<span class="muted">—</span>', m.best ? shortDate(m.best.date) : '', m.best ? `#dday/${m.best.date}` : null)}
@@ -140,6 +151,13 @@ export function renderDiscipline(root) {
   renderPeriods($('#disc-periods', root), m);
   $$('[data-dperiod]', root).forEach((b) => b.addEventListener('click', () => { state.dPeriod = b.dataset.dperiod; state.open['disc:trend'] = true; render(false); }));
   drawOpenLazyCharts(root);
+}
+
+function heroDelta(m, cur) {
+  const prev = m.prevScored(cur.date);
+  if (!prev) return '';
+  const d = cur.score - prev.score;
+  return `<a class="link small" href="#dday/${cur.date}">${Math.abs(d) < 0.05 ? 'Stable' : `${d > 0 ? '+' : '−'}${s100(Math.abs(d))} pts`} par rapport au ${shortDate(prev.date)} · pourquoi ?</a>`;
 }
 
 function trendBody(m) {
@@ -268,10 +286,12 @@ function howBody(m) {
   const tot = sc.reduce((a, s) => a + D.maxPoints(s), 0);
   return `<ol class="how">
       <li>Chaque statistique avec un objectif rapporte jusqu’à <b>points × importance</b>.</li>
-      <li><b>Non renseignée</b>, <b>non prévue</b> ou <b>sans objectif</b> : elle est <b>exclue</b>, elle ne coûte aucun point.</li>
-      <li>Renseignée : objectif atteint = tous ses points ; partiellement (méthode proportionnelle) = une part ; raté = 0, ce qui fait baisser le score.</li>
-      <li><b>Score = points obtenus ÷ points possibles des seuls indicateurs renseignés × 100.</b></li>
-      <li>Habitudes : « Fait » rapporte les points, « Pas fait » 0, « Non prévu » est exclu. Un jour hors programme, « Pas fait » est exclu.</li>
+      <li><b>Programme</b> de chaque statistique : facultative, chaque jour, jours choisis ou N fois par semaine. Un changement de programme s’applique à partir de sa date, jamais aux jours passés.</li>
+      <li><b>Prévue et réalisée</b> : tous ses points (ou une part, méthode proportionnelle). <b>Prévue et non réalisée</b> : 0 point, ce qui fait baisser le score.</li>
+      <li><b>Prévue mais non renseignée</b> : comptée comme non réalisée une fois la journée terminée. <b>La journée en cours n’est jamais pénalisée</b> : elle reste « en cours ».</li>
+      <li><b>Facultative non renseignée</b>, <b>non prévue ce jour-là</b> ou <b>sans objectif</b> : exclue, aucun effet. Une séance faite un jour non prévu est un bonus affiché, sans effet sur le score.</li>
+      <li>« N fois par semaine » : compté dans le score de la <b>semaine</b> (atteint dès N séances, sinon au prorata à la fin de la semaine).</li>
+      <li><b>Score = points obtenus ÷ points possibles des indicateurs comptés × 100</b> = 100 − la somme des pertes détaillées dans chaque journée.</li>
       <li>Série : jours suivis consécutifs avec un score ≥ ${m.threshold}. Un jour sans donnée est neutre.</li>
     </ol>
     <div class="wtable">${sc.map((s) => `<div class="wrow"><span>${esc(s.name)}<small>${D.FREQUENCIES[s.frequency].toLowerCase()} · ${D.SCORINGS[s.scoring].toLowerCase()}</small></span><span>${fmt(s.points, 0)}${s.importance !== 1 ? ` × ${fmt(s.importance, 1)}` : ''}</span><b>${tot ? fmt((D.maxPoints(s) / tot) * 100, 0) : 0} %</b></div>`).join('')}</div>
@@ -282,22 +302,36 @@ function howBody(m) {
 function itemRow(it) {
   const s = it.stat;
   const val = esc(D.formatValue(s, it.value));
-  const tags = `${it.from === 'entry' ? '<span class="tag">suivi corporel</span>' : ''}${it.offSchedule ? '<span class="tag tag-ref">hors programme</span>' : ''}`;
+  const tags = `${it.from === 'entry' ? '<span class="tag">suivi corporel</span>' : ''}${it.bonus ? '<span class="tag tag-ref">bonus</span>' : ''}`;
+  const outTag = { done: '<span class="tag tag-ok">réalisé</span>', partial: '<span class="tag tag-warn">partiel</span>', missed: '<span class="tag tag-bad">manqué</span>' }[it.outcome] || '';
+  if (it.times) {
+    const v = `${it.value}/${it.target} séance${it.target > 1 ? 's' : ''} cette semaine`;
+    if (it.status === 'pending') return `<div class="srow excl"><div class="srow-main"><b>${esc(s.name)}</b><small>${esc(v)} · <span class="tag">en cours</span></small><div class="bar"><span data-w="${(it.progress || 0) * 100}"></span></div></div><div class="srow-pts"><small>en cours</small></div></div>`;
+    return `<div class="srow"><div class="srow-main"><b>${esc(s.name)}</b><small>${esc(v)} ${outTag}</small><div class="bar"><span data-w="${it.ratio * 100}"></span></div></div><div class="srow-pts"><b>${D.fmtPts(it.earned)}/${D.fmtPts(it.max)}</b><small>${fmt(it.ratio * 100, 0)} %</small></div></div>`;
+  }
   if (it.status === 'scored') {
-    return `<div class="srow"><div class="srow-main"><b>${esc(s.name)}</b><small>${val} · objectif ${esc(D.formatGoal(s, it.goal))} ${tags}</small><div class="bar"><span data-w="${it.ratio * 100}"></span></div></div>
+    return `<div class="srow"><div class="srow-main"><b>${esc(s.name)}</b><small>${it.unfilled ? esc(it.reason) : `${val} · objectif ${esc(D.formatGoal(s, it.goal))}`} ${outTag} ${tags}</small><div class="bar"><span data-w="${it.ratio * 100}"></span></div></div>
       <div class="srow-pts"><b>${D.fmtPts(it.earned)}/${D.fmtPts(it.max)}</b><small>${fmt(it.ratio * 100, 0)} %</small></div></div>`;
   }
-  return `<div class="srow excl"><div class="srow-main"><b>${esc(s.name)}</b><small>${it.status === 'info' ? val : esc(it.reason)}${it.status === 'excluded' && !D.isEmptyValue(it.value) ? ` · ${val}` : ''} ${tags}</small></div><div class="srow-pts"><small>${it.status === 'info' ? 'sans score' : 'exclu'}</small></div></div>`;
+  if (it.status === 'pending') {
+    return `<div class="srow excl"><div class="srow-main"><b>${esc(s.name)}</b><small>${D.isEmptyValue(it.value) ? '' : `${val} · objectif ${esc(D.formatGoal(s, it.goal))} · `}${esc(it.reason)}</small>${isNum(it.progress) ? `<div class="bar"><span data-w="${it.progress * 100}"></span></div>` : ''}</div><div class="srow-pts"><small>en cours</small></div></div>`;
+  }
+  const label = it.status === 'info' ? 'sans score' : it.status === 'weekly' ? 'semaine' : 'exclu';
+  return `<div class="srow excl"><div class="srow-main"><b>${esc(s.name)}</b><small>${it.status === 'info' ? val : esc(it.reason)}${it.status !== 'info' && !D.isEmptyValue(it.value) ? ` · ${val}` : ''} ${tags}</small></div><div class="srow-pts"><small>${label}</small></div></div>`;
 }
 
 function breakdown(agg, title) {
   const sc = agg.items.filter((i) => i.status === 'scored');
+  const pend = agg.items.filter((i) => i.status === 'pending');
+  const wk = agg.items.filter((i) => i.status === 'weekly');
   const ex = agg.items.filter((i) => i.status === 'excluded');
   const inf = agg.items.filter((i) => i.status === 'info' && !D.isEmptyValue(i.value));
   return `<div class="card">
     <h3>${title}</h3>
     ${sc.length ? sc.map(itemRow).join('') : '<p class="muted small">Aucun indicateur noté.</p>'}
     ${agg.score !== null ? `<div class="total-line">Total : <b>${D.fmtPts(agg.earned)} / ${D.fmtPts(agg.max)} pts</b> → ${D.fmtPts(agg.earned)} ÷ ${D.fmtPts(agg.max)} × 100 = <b>${s100(agg.score)}/100</b></div>` : '<div class="total-line">Pas encore de score : aucun indicateur renseigné et applicable.</div>'}
+    ${pend.length ? `<h4>En cours (pas encore pénalisé)</h4>${pend.map(itemRow).join('')}` : ''}
+    ${wk.length ? `<details class="excl-list"><summary>${wk.length} objectif(s) hebdomadaire(s) — comptés dans la semaine</summary>${wk.map(itemRow).join('')}</details>` : ''}
     ${ex.length ? `<details class="excl-list"><summary>${ex.length} exclu(s) du calcul</summary>${ex.map(itemRow).join('')}</details>` : ''}
     ${inf.length ? `<details class="excl-list"><summary>${inf.length} suivi(s) sans score</summary>${inf.map(itemRow).join('')}</details>` : ''}
   </div>`;
@@ -323,28 +357,47 @@ export function renderDday(root) {
         <div class="disc-hero-text">
           <span class="label">Score du jour</span>
           <b>${day.score !== null ? `${s100(day.score)} / 100` : 'Pas encore de score'}</b>
-          <span class="muted small">${day.score !== null ? `${D.fmtPts(day.earned)} / ${D.fmtPts(day.max)} points · ${regular ? 'journée régulière' : `sous le seuil de ${m.threshold}`}` : 'Rien de renseigné ce jour : aucune pénalité.'}</span>
+          <span class="muted small">${day.score !== null ? `${D.fmtPts(day.earned)} / ${D.fmtPts(day.max)} points · ${regular ? 'journée régulière' : `sous le seuil de ${m.threshold}`}` : day.counts.pending ? 'Journée en cours : rien n’est encore pénalisé.' : 'Rien de compté ce jour : aucune pénalité.'}</span>
+          ${day.counts.planned ? `<span class="muted small">${countsTxt(day.counts)}</span>` : ''}
           ${confidence(day.n)}
         </div>
       </div>
       <div class="disc-hero-actions">${date <= today ? `<a class="btn btn-primary" href="#dedit/${date}">${m.ctx.records.has(date) ? 'Modifier cette journée' : 'Saisir cette journée'}</a>` : ''}</div>
     </div>
+    ${day.score !== null ? explainCard(day, m.prevScored(date)) : ''}
     ${breakdown(day, 'Détail du score')}
     ${section({ id: 'dday:week', title: `Semaine du ${shortDate(w.start)}`, summary: w.score !== null ? `${s100(w.score)}/100` : '—', open: !!w.weekItems.length, body: `
-      ${row('Score de la semaine', pct(w.score), `${w.trackedDays} jour(s) suivi(s)`)}
+      ${row('Score de la semaine', pct(w.score), `${w.trackedDays} jour(s) suivi(s) · ${countsTxt(w.counts)}`)}
       ${row('Points', w.max ? `${D.fmtPts(w.earned)} / ${D.fmtPts(w.max)}` : '—')}
-      ${w.weekItems.length ? `<h4>Statistiques hebdomadaires</h4>${w.weekItems.map(itemRow).join('')}` : ''}
+      ${w.weekItems.length ? `<h4>Objectifs de la semaine</h4>${w.weekItems.map(itemRow).join('')}` : ''}
       <div class="week-strip">${w.days.map((d) => `<a class="cal-day h${bin(d.score)}${d.date === date ? ' sel' : ''}" href="#dday/${d.date}"><b>${D.WEEKDAYS[D.weekdayIndex(d.date)].slice(0, 1)}</b><small>${d.score !== null ? s100(d.score) : ''}</small></a>`).join('')}</div>
-      ${w.weekItems.length ? `<a class="btn btn-ghost btn-block" href="#dedit/${date}">Saisir les statistiques de la semaine</a>` : ''}` })}
+      ${w.weekItems.some((i) => !i.times) ? `<a class="btn btn-ghost btn-block" href="#dedit/${date}">Saisir les statistiques de la semaine</a>` : ''}` })}
     ${section({ id: 'dday:month', title: monthName(date), summary: mo.score !== null ? `${s100(mo.score)}/100` : '—', body: `
       ${row('Score du mois', pct(mo.score), `${mo.trackedDays} jour(s) suivi(s)`)}
       ${row('Points', mo.max ? `${D.fmtPts(mo.earned)} / ${D.fmtPts(mo.max)}` : '—')}
       ${mo.monthItems.length ? `<h4>Statistiques mensuelles</h4>${mo.monthItems.map(itemRow).join('')}` : ''}` })}`;
 }
 
+// Pourquoi ce score : 100 − pertes, et ce qui a changé depuis le jour noté précédent
+function explainCard(day, prev) {
+  const ex = D.explain(day, prev);
+  const lossRows = ex.losses.map((l) => `<div class="wrow"><span>${esc(l.item.name)}<small>${esc(l.item.unfilled ? 'prévu, non renseigné' : l.item.outcome === 'partial' ? `partiel : ${D.formatValue(l.item.stat, l.item.value)} pour ${D.formatGoal(l.item.stat, l.item.goal)}` : l.item.stat.type === 'bool' ? 'prévu, non réalisé' : `${D.formatValue(l.item.stat, l.item.value)} pour ${D.formatGoal(l.item.stat, l.item.goal)}`)}</small></span><span></span><b>−${s100(l.pts)}</b></div>`).join('');
+  const lab = (i) => (!i ? 'absent' : i.status === 'scored' ? `${fmt(i.ratio * 100, 0)} %` : i.status === 'pending' ? 'en cours' : i.status === 'weekly' ? 'semaine' : 'exclu');
+  const chRows = ex.changes.map((c) => `<div class="wrow"><span>${esc(c.name)}<small>${lab(c.before)} → ${lab(c.after)}</small></span><span></span><b class="${c.effect === 'down' ? 'bad' : 'good'}">${c.effect === 'down' ? '↓' : '↑'}</b></div>`).join('');
+  return `<div class="card">
+    <h3>Pourquoi ${s100(day.score)} ?</h3>
+    ${ex.losses.length ? `<p class="muted small">100 − points perdus = ${s100(day.score)}. Chaque perte est rapportée au total des points comptés ce jour (${D.fmtPts(day.max)}).</p><div class="wtable">${lossRows}</div>` : '<p class="muted small">Aucun point perdu : tous les objectifs comptés sont atteints.</p>'}
+    ${prev ? `<h4>Par rapport au ${shortDate(prev.date)} (${s100(prev.score)} → ${s100(day.score)}, ${ex.delta >= 0 ? '+' : '−'}${s100(Math.abs(ex.delta))})</h4>${chRows ? `<div class="wtable">${chRows}</div>` : '<p class="muted small">Mêmes résultats indicateur par indicateur.</p>'}` : ''}
+  </div>`;
+}
+
 // -------------------------------------------------------- Saisie --------
+// Calories, protéines et pas saisis ici sont écrits dans la journée du suivi
+// corporel (une seule source : le déficit et les bilans les utilisent aussi).
+const WRITE_TO_ENTRY = ['calories', 'protein', 'steps'];
 function readOnlyReason(s, date) {
   if (s.source === 'fatKg' || s.source === 'leanKg' || s.source === 'weighIns') return 'calculé';
+  if (s.source && D.ENTRY_SOURCES[s.source] && WRITE_TO_ENTRY.includes(s.source) && s.frequency === 'daily') return null;
   if (s.source && D.ENTRY_SOURCES[s.source]) {
     const e = state.entries.find((x) => x.date === date);
     if (e && isNum(e[D.ENTRY_SOURCES[s.source]])) return 'entry';
@@ -357,7 +410,10 @@ function fieldFor(s, v, date, ctx) {
   const ro = readOnlyReason(s, date);
   const id = esc(s.id);
   const goal = D.goalOf(s, date, ctx);
-  const hint = `${s.goal.kind !== 'none' && s.scoring !== 'none' ? `Objectif ${esc(D.formatGoal(s, goal))}` : 'Suivi sans score'}${s.type === 'bool' && s.schedule.mode === 'days' && s.frequency === 'daily' ? ` · prévu ${s.schedule.days.map((d) => D.WEEKDAYS[d]).join(', ') || 'jamais'}${s.schedule.days.includes(D.weekdayIndex(date)) ? '' : ' (pas aujourd’hui)'}` : ''}`;
+  const sch = D.scheduleAt(s, date);
+  const planned = sch.mode === 'every' || (sch.mode === 'days' && sch.days.includes(D.weekdayIndex(date)));
+  const schTxt = sch.mode === 'optional' ? 'facultatif' : sch.mode === 'times' ? `${sch.times}×/semaine` : planned ? '<b>prévu ce jour</b>' : 'non prévu ce jour';
+  const hint = `${s.goal.kind !== 'none' && s.scoring !== 'none' ? `Objectif ${esc(D.formatGoal(s, goal))} · ${schTxt}` : 'Suivi sans score'}`;
   const label = `<span>${esc(s.name)}${s.required ? ' <i class="req">obligatoire</i>' : ''}<small>${hint}</small></span>`;
   if (ro) {
     const val = D.evaluate(s, date, ctx).value;
@@ -438,7 +494,11 @@ export function renderDedit(root) {
   setTopbar({ title: 'Saisie discipline', back: { href: `#dday/${date}`, label: 'Journée' } });
   const m = discModel();
   const active = disc().stats.filter((s) => !s.archived && !D.DISPLAY_ONLY.includes(s.source));
-  const val = (s) => { const r = m.ctx.records.get(D.keyFor(s, date)); return r && r.values ? r.values[s.id] : undefined; };
+  const entry = state.entries.find((e) => e.date === date);
+  const val = (s) => {
+    if (WRITE_TO_ENTRY.includes(s.source) && entry && isNum(entry[s.source])) return entry[s.source];
+    const r = m.ctx.records.get(D.keyFor(s, date)); return r && r.values ? r.values[s.id] : undefined;
+  };
   const group = (title, list, foot = '') => (list.length ? `<div class="group"><div class="group-title">${title}</div>${list.map((s) => fieldFor(s, val(s), date, m.ctx)).join('')}${foot ? `<p class="group-foot">${foot}</p>` : ''}</div>` : '');
   const daily = active.filter((s) => s.frequency === 'daily');
   const byCat = Object.keys(D.CATEGORIES).map((c) => group(D.CATEGORIES[c], daily.filter((s) => s.category === c))).join('');
@@ -456,7 +516,7 @@ export function renderDedit(root) {
     <div id="disc-errors" class="errors" hidden></div>
     <button type="submit" class="btn btn-primary btn-block btn-lg" id="d-save">Enregistrer</button>
     ${m.ctx.records.has(date) ? '<button type="button" class="btn btn-danger-ghost btn-block" id="d-clear">Effacer les saisies de ce jour</button>' : ''}
-    <p class="muted small center">Les statistiques liées à ton suivi corporel (calories, protéines, pas, poids…) sont lues dans ta pesée du jour quand elle existe.</p>
+    <p class="muted small center">Calories, protéines et pas sont enregistrés dans ta journée du suivi corporel (une seule valeur, jamais en double). Poids et mensurations se saisissent dans le suivi.</p>
   </form>`;
 
   const form = $('#disc-form', root);
@@ -483,9 +543,32 @@ export function renderDedit(root) {
     const box = $('#disc-errors');
     if (errs.length) { box.innerHTML = errs.map(esc).join('<br>'); box.hidden = false; return; }
     box.hidden = true;
+    const now = new Date().toISOString();
+    // 1) champs du suivi corporel → la journée (créée sans pesée si besoin)
+    const toEntry = disc().stats.filter((s) => s.id in values && WRITE_TO_ENTRY.includes(s.source) && s.frequency === 'daily');
+    if (toEntry.length) {
+      const cur = state.entries.find((e) => e.date === date);
+      const next = cur ? { ...cur } : { date, snapshot: { sex: state.settings.sex, age: state.settings.age, height: state.settings.height, multiplier: state.settings.multiplier }, createdAt: now };
+      let changed = false;
+      for (const s of toEntry) {
+        const v = values[s.id];
+        const old = next[s.source];
+        if (D.isEmptyValue(v)) { if (old !== undefined) { delete next[s.source]; changed = true; } } else if (old !== v) { next[s.source] = v; changed = true; }
+        values[s.id] = undefined; // jamais en double dans la fiche discipline
+      }
+      const meaningful = Object.keys(next).some((k) => !['date', 'snapshot', 'createdAt', 'updatedAt'].includes(k));
+      if (changed) {
+        next.updatedAt = now;
+        try {
+          if (cur && !meaningful) await db.remove(date);
+          else if (meaningful) await (cur ? db.replace(date, next) : db.add(next));
+        } catch (err) { toast('Erreur d’enregistrement : ' + err.message); return; }
+        await reloadEntries();
+      }
+    }
+    // 2) statistiques discipline → fiches jour / semaine / mois
     const recs = editedRecords(date, values);
     const keys = new Set(disc().stats.filter((s) => s.id in values).map((s) => D.keyFor(s, date)));
-    const now = new Date().toISOString();
     for (const k of keys) {
       const r = recs.get(k);
       if (!r || !Object.keys(r.values).length) await db.removeStat(k);
@@ -504,6 +587,11 @@ export function renderDedit(root) {
     location.hash = '#dday/' + date;
   });
   live();
+  const focus = state.dFocus; state.dFocus = null;
+  if (focus) {
+    const g = $$('.group-title', root).find((t) => t.textContent === D.CATEGORIES[focus]);
+    if (g) setTimeout(() => g.scrollIntoView({ block: 'start', behavior: 'smooth' }), 60);
+  }
 }
 
 // ------------------------------------------- Gestion des statistiques ---
@@ -511,6 +599,7 @@ function statSub(s, total) {
   const parts = [D.TYPES[s.type], D.FREQUENCIES[s.frequency].toLowerCase()];
   if (s.scoring !== 'none' && s.goal.kind !== 'none') {
     parts.push(D.formatGoal(s, s.goal));
+    parts.push(D.scheduleLabel(s.schedule).toLowerCase());
     parts.push(`${fmt(D.maxPoints(s), Number.isInteger(D.maxPoints(s)) ? 0 : 1)} pts${total ? ` (${fmt((D.maxPoints(s) / total) * 100, 0)} %)` : ''}`);
   } else parts.push('sans score');
   return parts.join(' · ');
@@ -653,9 +742,10 @@ export function renderDstat(root) {
       ${['min', 'max', 'range'].includes(s.goal.kind) && !s.goal.fromPlan ? goalInput(s, 'v', s.goal.value, s.goal.kind === 'range' ? 'Minimum' : 'Objectif') : ''}
       ${s.goal.kind === 'range' ? goalInput(s, 'v2', s.goal.value2, 'Maximum') : ''}
       ${['max', 'range'].includes(s.goal.kind) || (s.goal.kind === 'min' && s.type === 'time') ? `<label class="frow"><span>Écart toléré<small>au-delà : 0 point (méthode proportionnelle)</small></span><span class="frow-input"><input type="text" inputmode="decimal" id="ds-tol" value="${esc(inVal(s.goal.tolerance))}" placeholder="auto">${tolUnit ? `<em>${esc(tolUnit)}</em>` : ''}</span></label>` : ''}
-      ${s.type === 'bool' && s.frequency === 'daily' ? `<div class="frow col"><span>Programme<small>un jour non prévu, « Pas fait » n’est jamais pénalisé</small></span>${segmented('dssched', [['always', 'Tous les jours'], ['days', 'Jours choisis']], s.schedule.mode, 'data-dssched')}
-        ${s.schedule.mode === 'days' ? `<div class="chips">${D.WEEKDAYS.map((w, i) => `<button type="button" class="chip ${s.schedule.days.includes(i) ? 'on' : ''}" data-wd="${i}">${w}</button>`).join('')}</div>` : ''}</div>` : ''}
+      ${scored && s.type !== 'bool' ? `<label class="frow"><span>Considéré comme réalisé à partir de<small>condition de validation : part de la cible atteinte</small></span><span class="frow-input"><input type="text" inputmode="numeric" id="ds-val" value="${esc(inVal(s.validate))}" placeholder="100"><em>%</em></span></label>` : ''}
     </div>
+
+    ${scored ? programGroup(s, existing) : ''}
 
     <div class="group">
       <div class="group-title">Score</div>
@@ -692,6 +782,9 @@ export function renderDstat(root) {
     if ($('#ds-imp')) s.importance = Number($('#ds-imp').value);
     s.required = $('#ds-req').checked;
     s.visible = $('#ds-vis').checked;
+    if ($('#ds-val')) s.validate = num($('#ds-val').value);
+    if ($('#ds-times')) s.schedule.times = Number($('#ds-times').value);
+    if ($('#ds-from')) s.schedule.from = $('#ds-from').value || null;
   };
   const rerender = () => { read(); Object.assign(s, D.normalizeStat({ ...s, points: isNum(s.points) ? s.points : 10 }), { points: s.points }); render(false); };
   ['#ds-type', '#ds-kind', '#ds-imp', '#ds-fromplan', '#ds-cat'].forEach((q) => { const e = $(q, root); if (e) e.addEventListener('change', rerender); });
@@ -699,6 +792,7 @@ export function renderDstat(root) {
   $$('[data-dsfreq]', root).forEach((b) => b.addEventListener('click', () => { read(); s.frequency = b.dataset.dsfreq; rerender(); }));
   $$('[data-dsscore]', root).forEach((b) => b.addEventListener('click', () => { read(); s.scoring = b.dataset.dsscore; if (s.scoring !== 'none' && s.goal.kind === 'none') s.goal.kind = s.type === 'bool' ? 'done' : 'min'; rerender(); }));
   $$('[data-dssched]', root).forEach((b) => b.addEventListener('click', () => { read(); s.schedule.mode = b.dataset.dssched; render(false); }));
+  $('#ds-times', root)?.addEventListener('change', () => { read(); render(false); });
   $$('[data-wd]', root).forEach((b) => b.addEventListener('click', () => {
     read(); const i = Number(b.dataset.wd);
     s.schedule.days = s.schedule.days.includes(i) ? s.schedule.days.filter((x) => x !== i) : [...s.schedule.days, i].sort();
@@ -717,10 +811,21 @@ export function renderDstat(root) {
     if ([s.goal.value, s.goal.value2, s.goal.tolerance].some((x) => Number.isNaN(x))) errs.push('Valeur non numérique dans l’objectif.');
     if (s.goal.tolerance !== null && isNum(s.goal.tolerance) && s.goal.tolerance <= 0) errs.push('L’écart toléré doit être positif.');
     if (s.scoring !== 'none' && (!isNum(s.points) || s.points < 0 || s.points > 1000)) errs.push('Points maximum entre 0 et 1000.');
-    if (s.type === 'bool' && s.schedule.mode === 'days' && !s.schedule.days.length) errs.push('Choisis au moins un jour de programme.');
+    if (s.schedule.mode === 'days' && !s.schedule.days.length) errs.push('Choisis au moins un jour de programme.');
+    if (s.validate !== null && (!isNum(s.validate) || s.validate <= 0 || s.validate > 100)) errs.push('Condition de validation entre 1 et 100 %.');
+    if (s.schedule.mode !== 'optional' && !isValidISODate(s.schedule.from || '')) errs.push('Indique la date de début du programme.');
     const box = $('#ds-errors');
     if (errs.length) { box.innerHTML = errs.map(esc).join('<br>'); box.hidden = false; box.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
     box.hidden = true;
+    // Programme modifié : l'ancien est conservé pour sa période (jamais rétroactif)
+    const sameSched = (a, b) => a.mode === b.mode && a.times === b.times && a.days.join() === b.days.join();
+    if (existing && !sameSched(existing.schedule, s.schedule)) {
+      const old = { ...existing.schedule, days: [...existing.schedule.days] };
+      if (s.schedule.mode === 'optional') s.schedule.from = s.schedule.from || todayISO();
+      s.scheduleHistory = [...(existing.scheduleHistory || [])];
+      if (old.mode !== 'optional') s.scheduleHistory.push({ ...old, from: old.from || '2000-01-01' });
+    }
+    if (!isNum(s.validate)) s.validate = 100;
     const clean = D.normalizeStat({ ...s, name: s.name.trim(), updatedAt: new Date().toISOString() });
     const i = d.stats.findIndex((x) => x.id === clean.id);
     if (i >= 0) d.stats[i] = clean; else d.stats.push(clean);
@@ -736,6 +841,34 @@ export function renderDstat(root) {
     $('#ds-delete', root).addEventListener('click', () => { state.dDraft = null; purgeStat(existing.id); });
   }
   $$('[data-w]', root).forEach((e) => { e.style.width = Math.max(0, Math.min(100, Number(e.dataset.w))) + '%'; });
+}
+
+// Programme : quand l'habitude est prévue (et depuis quand)
+function programGroup(s, existing) {
+  const daily = s.frequency === 'daily';
+  const per = s.frequency === 'weekly' ? 'Chaque semaine' : s.frequency === 'monthly' ? 'Chaque mois' : 'Chaque jour';
+  const modes = daily ? [['optional', 'Facultative'], ['every', per], ['days', 'Jours'], ['times', 'N×/sem.']] : [['optional', 'Facultative'], ['every', per]];
+  const sc = s.schedule;
+  const changed = existing && (existing.schedule.mode !== sc.mode || existing.schedule.times !== sc.times || existing.schedule.days.join() !== sc.days.join());
+  if (changed && (!sc.from || (existing.schedule.from && sc.from === existing.schedule.from))) sc.from = todayISO();
+  if (!existing && sc.mode !== 'optional' && !sc.from) sc.from = todayISO();
+  const explain = {
+    optional: 'Comptée seulement quand tu la renseignes. Non renseignée : aucune pénalité.',
+    every: `Prévue ${daily ? 'chaque jour' : s.frequency === 'weekly' ? 'chaque semaine' : 'chaque mois'} : non réalisée ou non renseignée à la fin de la ${daily ? 'journée' : 'période'} = 0 point. La ${daily ? 'journée' : 'période'} en cours n’est jamais pénalisée.`,
+    days: 'Prévue uniquement les jours choisis. Les autres jours, elle n’influence jamais le score (une séance faite quand même est affichée en bonus).',
+    times: `Objectif de ${sc.times} fois par semaine, compté dans le score de la semaine : atteint dès ${sc.times} jour${sc.times > 1 ? 's' : ''} réalisé${sc.times > 1 ? 's' : ''}, sinon au prorata à la fin de la semaine.`,
+  }[sc.mode];
+  const hist = existing && existing.scheduleHistory && existing.scheduleHistory.length
+    ? `<p class="group-foot">Programmes précédents : ${existing.scheduleHistory.map((h) => `${D.scheduleLabel(h).toLowerCase()} depuis le ${shortDate(h.from)}`).join(' ; ')}.</p>` : '';
+  return `<div class="group">
+    <div class="group-title">Programme</div>
+    <div class="frow col"><span>Quand est-elle prévue ?</span>${segmented('dssched', modes, sc.mode, 'data-dssched')}
+      ${sc.mode === 'days' ? `<div class="chips">${D.WEEKDAYS.map((w, i) => `<button type="button" class="chip ${sc.days.includes(i) ? 'on' : ''}" data-wd="${i}">${w}</button>`).join('')}</div>` : ''}
+    </div>
+    ${sc.mode === 'times' ? `<label class="frow"><span>Fréquence hebdomadaire</span><span class="frow-input"><select id="ds-times">${[1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${sc.times === n ? 'selected' : ''}>${n} fois</option>`).join('')}</select></span></label>` : ''}
+    ${sc.mode !== 'optional' ? `<label class="frow"><span>À partir du<small>les jours précédents ne sont pas recalculés</small></span><span class="frow-input"><input type="date" id="ds-from" value="${esc(sc.from || todayISO())}"></span></label>` : ''}
+    <p class="group-foot">${explain}</p>${hist}
+  </div>`;
 }
 
 // ---------------------------------------------------- Export CSV --------

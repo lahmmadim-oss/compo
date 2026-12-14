@@ -8,6 +8,7 @@ import {
   defaultSettings, normalizeSettings, MIN_MODEL_BF, buildModel, buildTable,
   buildGoals, buildDashboard, listPeriods, buildReport, modelBF, DASHBOARD_SECTIONS,
   newPlan, newPlanId, PLAN_FIELDS, activePlan, planEnergyAt, buildPlanGoals, comparePlans,
+  buildObjective, pausedDays,
 } from './model.js';
 import { lineChart, sparkline } from './charts.js';
 import { isValidKey } from './discipline.js';
@@ -17,7 +18,7 @@ import { renderDiscipline, renderDday, renderDedit, renderDstats, renderDlib, re
 const state = {
   entries: [], settings: defaultSettings(), model: null,
   page: 'home', arg: null, prevPage: null,
-  seg: { history: 'journal', plans: 'list', reports: 'week' },
+  seg: { history: 'journal', plans: 'progress', reports: 'week' },
   draft: null, open: {}, compare: null, detailPeriod: '90',
   // Discipline : fiches (jour / semaine / mois) et état de l'interface
   stats: [], dMonth: null, dPeriod: '90', dSeg: 'week', dDraft: null, dDraftKey: null,
@@ -38,11 +39,11 @@ const METHOD_STYLE = {
   other: { color: 'var(--c-plan)', shape: 'cross' },
 };
 const TITLES = {
-  home: 'Accueil', add: 'Nouvelle journée', history: 'Historique', plans: 'Plans',
+  home: 'Accueil', add: 'Nouvelle journée', history: 'Suivi', plans: 'Objectifs',
   plan: 'Plan', reports: 'Bilans', settings: 'Réglages', detail: 'Détail',
   discipline: 'Discipline', dday: 'Journée', dedit: 'Saisie discipline', dstats: 'Statistiques', dlib: 'Bibliothèque', dstat: 'Statistique',
 };
-const TAB_OF = { home: 'home', detail: 'home', add: 'add', history: 'history', plans: 'plans', plan: 'plans', reports: 'reports', settings: '', discipline: 'discipline', dday: 'discipline', dedit: 'discipline', dstats: 'discipline', dlib: 'discipline', dstat: 'discipline' };
+const TAB_OF = { home: 'home', detail: 'home', add: 'add', history: 'history', plans: 'plans', plan: 'plans', reports: 'history', settings: '', discipline: 'discipline', dday: 'discipline', dedit: 'discipline', dstats: 'discipline', dlib: 'discipline', dstat: 'discipline' };
 const OPT_COLS = {
   fatKg: 'MG (kg)', leanKg: 'MM (kg)', bmr: 'BMR', tdee: 'TDEE', kcal: 'Calories',
   deficit: 'Déficit', protein: 'Protéines', plan: 'Plan', gapToPlan: 'Écart plan',
@@ -79,8 +80,10 @@ async function init() {
       await db.replaceAll([], settings);
     }
     const hadPlans = settings && Array.isArray(settings.plans) && settings.plans.length;
-    state.settings = normalizeSettings(settings);
-    if (!hadPlans) await db.setMeta('settings', state.settings); // migration enregistrée une fois
+    // Discipline v2.1 → v2.2 : programmes datés (appliqués à partir d'aujourd'hui)
+    const discMig = !!(settings && settings.discipline && Array.isArray(settings.discipline.stats) && settings.discipline.stats.some((x) => x && !('validate' in x)));
+    state.settings = normalizeSettings(settings, todayISO());
+    if (!hadPlans || discMig) await db.setMeta('settings', state.settings); // migration enregistrée une fois
     state.entries = await db.getAll();
     state.stats = await db.getStats();
   } catch (err) {
@@ -104,6 +107,7 @@ async function init() {
   });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   document.addEventListener('click', onSectionToggle);
+  $('#tab-add').addEventListener('click', (ev) => { ev.preventDefault(); openQuickAdd(); });
   route();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
@@ -133,6 +137,11 @@ async function reload() {
   render(false);
 }
 
+async function reloadEntries() {
+  state.entries = await db.getAll();
+  recompute();
+}
+
 async function saveSettings() {
   await db.setMeta('settings', state.settings);
   recompute();
@@ -141,6 +150,7 @@ async function saveSettings() {
 // --------------------------------------------------------------- Routage --
 function route() {
   const [page, ...rest] = (location.hash.slice(1) || 'home').split('/');
+  if (page === 'reports') { state.seg.history = 'reports'; location.replace('#history'); return; }
   const p = TITLES[page] ? page : 'home';
   if (p === 'settings' && state.page !== 'settings') state.settingsFrom = state.lastHash || '#home';
   state.lastHash = location.hash || '#home';
@@ -168,7 +178,7 @@ function render(animate = false) {
   const view = $('#view');
   const fn = {
     home: renderHome, detail: renderDetail, add: renderAdd, history: renderHistory,
-    plans: renderPlans, plan: renderPlanEditor, reports: renderReports, settings: renderSettings,
+    plans: renderPlans, plan: renderPlanEditor, settings: renderSettings,
     discipline: renderDiscipline, dday: renderDday, dedit: renderDedit, dstats: renderDstats, dlib: renderDlib, dstat: renderDstat,
   }[state.page];
   view.innerHTML = '';
@@ -265,7 +275,7 @@ function dialog({ title, html, buttons, onOpen }) {
     d.oncancel = (e) => { e.preventDefault(); finish(undefined); };
     d.onclick = (e) => { if (e.target === d) finish(undefined); };
     d.showModal();
-    if (onOpen) onOpen($('#dialog-content'));
+    if (onOpen) onOpen($('#dialog-content'), finish);
   });
 }
 
@@ -283,6 +293,40 @@ function toast(msg, ms = 2600) {
   t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
   clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, ms);
 }
+
+// ------------------------------------------------ Bouton central « + » --
+// Feuille d'actions rapides (jamais une page vide).
+const QUICK = [
+  { id: 'weight', title: 'Ajouter une pesée', sub: 'poids, masse grasse', icon: '<path d="M5 20h14l-1.5-11h-11z"/><path d="M9.5 9a2.5 2.5 0 0 1 5 0"/><path d="M12 13.5l1.5-1.5"/>' },
+  { id: 'calories', title: 'Nutrition du jour', sub: 'calories, protéines', icon: '<path d="M7 3v8a2 2 0 0 0 4 0V3M9 11v10M16 21V3c-2 1.5-3 4-3 7h3"/>' },
+  { id: 'deficit', title: 'Déficit calorique', sub: 'déficit ou dépense du jour', icon: '<path d="M12 3c3 4 5 6.5 5 10a5 5 0 0 1-10 0c0-2 1-3.5 2-5 .5 1.5 1.5 2.5 3 2.5 0-3-1-5 0-7.5z"/>' },
+  { id: 'activity', title: 'Activité sportive', sub: 'séances, pas, durée', icon: '<path d="M4 9v6M20 9v6M7 7v10M17 7v10M7 12h10"/>' },
+  { id: 'discipline', title: 'Statistiques discipline', sub: 'compléter la journée', icon: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6.5-6.5"/>' },
+  { id: 'objective', title: 'Nouvel objectif', sub: 'poids cible, échéance', icon: '<path d="M6 21V4.5M6 4.5h11l-2.5 4 2.5 4H6"/>' },
+];
+function openQuickAdd() {
+  if ($('#dialog').open) return;
+  const today = todayISO();
+  const hasToday = state.entries.some((e) => e.date === today);
+  const html = `<div class="quick-grid">${QUICK.map((q) => `<button type="button" class="quick-tile" data-quick="${q.id}"><svg viewBox="0 0 24 24" aria-hidden="true">${q.icon}</svg><b>${q.title}</b><small>${q.sub}</small></button>`).join('')}</div>
+    <p class="muted small center">${hasToday ? 'Une saisie existe déjà aujourd’hui : elle sera complétée, rien n’est écrasé sans confirmation.' : `Aujourd’hui, ${frDate(today, { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' })}`}</p>`;
+  dialog({ title: 'Ajouter', html, buttons: [{ label: 'Fermer', value: null, cls: 'btn-ghost' }], onOpen: (c, finish) => {
+    $('#dialog').classList.add('quick');
+    $$('[data-quick]', c).forEach((b) => b.addEventListener('click', () => finish(b.dataset.quick)));
+  } }).then((id) => {
+    $('#dialog').classList.remove('quick');
+    if (!id) return;
+    const addHash = hasToday ? '#add/' + today : '#add';
+    if (id === 'weight') { state.addFocus = 'weight'; go(addHash); }
+    else if (id === 'calories') { state.addFocus = 'calories'; go(addHash); }
+    else if (id === 'deficit') { state.addFocus = 'deficit'; go(addHash); }
+    else if (id === 'activity') { state.dFocus = 'activity'; go('#dedit/' + today); }
+    else if (id === 'discipline') { state.dFocus = null; go('#dedit/' + today); }
+    else if (id === 'objective') go('#plan/new');
+  });
+}
+// Navigue ; si l'adresse est déjà la bonne, redessine quand même (focus).
+function go(hash) { if (location.hash === hash) route(); else location.hash = hash; }
 
 // ------------------------------------------------------------- Accueil --
 function renderHome(root) {
@@ -560,7 +604,7 @@ function renderDetail(root) {
     ${section({ id: `detail:${key}:month`, title: 'Moyennes mensuelles', summary: '', body: pts.length ? thead('Mois', 'Moyenne', 'vs préc.') + agg(monthStart) : '<p class="muted">Aucune donnée.</p>' })}
     ${compare}
     ${section({ id: `detail:${key}:calc`, title: 'Comment c’est calculé', summary: '', body: calc })}
-    <a class="btn btn-ghost btn-block" href="#history">Ouvrir l’historique complet</a>`;
+    <a class="btn btn-ghost btn-block" href="#history">Ouvrir le suivi complet</a>`;
   $$('[data-dp]', root).forEach((b) => b.addEventListener('click', () => { state.detailPeriod = b.dataset.dp; render(false); }));
   const c = $('#detail-chart', root);
   if (key === 'weight') weightChart(c, from, m.endDate);
@@ -622,7 +666,7 @@ function goalCard(g, isPlan) {
 function renderAdd(root) {
   const editing = state.arg ? state.entries.find((e) => e.date === state.arg) : null;
   if (state.arg && !editing) { location.hash = '#add'; return; }
-  setTopbar({ title: editing ? 'Modifier la journée' : 'Nouvelle journée', back: editing ? { href: '#history', label: 'Historique' } : null });
+  setTopbar({ title: editing ? 'Modifier la journée' : 'Nouvelle journée', back: editing ? { href: '#history', label: 'Suivi' } : null });
   const e = editing || { date: todayISO(), bfMethod: lastMethod() };
   const field = (id, label, value, unitTxt, mode = 'decimal', ph = '') => `
     <label class="frow"><span>${label}</span><span class="frow-input"><input id="f-${id}" name="${id}" type="text" inputmode="${mode}" autocomplete="off" placeholder="${ph}" value="${esc(value)}"><em>${unitTxt}</em></span></label>`;
@@ -632,7 +676,7 @@ function renderAdd(root) {
       <div class="card weight-card">
         <label class="date-pill"><input id="f-date" name="date" type="date" value="${e.date}" required></label>
         <div class="weight-input"><input id="f-weight" name="weight" type="text" inputmode="decimal" autocomplete="off" placeholder="${isNum(lastW) ? inVal(lastW) : '0,0'}" value="${esc(inVal(e.weight))}" aria-label="Poids en kg"><span>kg</span></div>
-        <span class="muted small">Poids <i class="req">obligatoire</i>${isNum(lastW) && !editing ? ` · dernier : ${fmt(lastW)} kg` : ''}</span>
+        <span class="muted small">Poids <i>facultatif si tu saisis autre chose</i>${isNum(lastW) && !editing ? ` · dernier : ${fmt(lastW)} kg` : ''}</span>
       </div>
 
       <div class="group">
@@ -645,9 +689,11 @@ function renderAdd(root) {
       </div>
 
       <div class="group">
-        <div class="group-title">Nutrition</div>
+        <div class="group-title">Nutrition et énergie</div>
         ${field('calories', 'Apport calorique', inVal(e.calories), 'kcal', 'numeric')}
         ${field('protein', 'Protéines', inVal(e.protein), 'g', 'numeric')}
+        ${field('tdee', 'Dépense du jour (TDEE)<small>facultatif : sinon estimée</small>', inVal(e.tdee), 'kcal', 'numeric', 'estimée')}
+        ${field('deficit', 'Déficit du jour<small>facultatif : sinon TDEE − apport</small>', inVal(e.deficit), 'kcal', 'text', 'calculé')}
       </div>
 
       <div id="calc-preview" class="preview card"></div>
@@ -667,16 +713,21 @@ function renderAdd(root) {
     </form>`;
   const form = $('#entry-form', root);
   const preview = () => {
-    const w = num($('#f-weight').value); const bf = num($('#f-bodyFat').value); const kc = num($('#f-calories').value);
+    const w = num($('#f-weight').value); const bf = num($('#f-bodyFat').value);
     const p = editing && editing.snapshot ? editing.snapshot : state.settings;
+    const date = $('#f-date').value || todayISO();
+    const draft = { date, weight: w, bodyFat: bf, calories: num($('#f-calories').value), tdee: num($('#f-tdee').value), deficit: num($('#f-deficit').value), snapshot: p };
+    for (const k of Object.keys(draft)) if (Number.isNaN(draft[k]) || draft[k] === null) delete draft[k];
+    const fbW = isNum(w) ? null : state.model.weightAt(date);
+    const der = deriveEntry(draft, { ...state.settings, ...p }, fbW);
     const out = [];
     if (isNum(w) && isNum(bf)) out.push(['Masse grasse', `${fmt(w * bf / 100)} kg`], ['Masse maigre est.', `${fmt(w - w * bf / 100)} kg`]);
-    if (isNum(w)) {
-      const b = bmr({ weight: w, height: p.height, age: p.age, sex: p.sex || state.settings.sex });
-      const t = b * p.multiplier;
-      out.push(['BMR', `${fmt(b, 0)} kcal`], ['TDEE estimé', `${fmt(t, 0)} kcal`]);
-      if (isNum(kc)) out.push([t - kc >= 0 ? 'Déficit estimé' : 'Surplus estimé', `${fmt(Math.abs(t - kc), 0)} kcal`]);
-    }
+    if (isNum(der.bmr) && !isNum(draft.tdee)) out.push(['BMR', `${fmt(der.bmr, 0)} kcal`]);
+    if (isNum(der.tdee)) out.push([isNum(draft.tdee) ? 'TDEE saisi' : `TDEE estimé${isNum(w) ? '' : ' (dernier poids)'}`, `${fmt(der.tdee, 0)} kcal`]);
+    if (isNum(der.deficit)) {
+      const src = { manual: 'saisi', tdee: 'TDEE saisi − apport', computed: 'TDEE estimé − apport' }[der.deficitSource];
+      out.push([`${der.deficit >= 0 ? 'Déficit' : 'Surplus'} retenu · ${src}`, `${fmt(Math.abs(der.deficit), 0)} kcal`]);
+    } else if (isNum(draft.tdee) || isNum(w)) out.push(['Déficit', 'inconnu sans apport']);
     const pv = $('#calc-preview');
     pv.innerHTML = out.map(([a, b]) => `<span><small>${a}</small><b>${b}</b></span>`).join('');
     pv.classList.toggle('hidden', !out.length);
@@ -685,7 +736,9 @@ function renderAdd(root) {
   preview();
   form.addEventListener('submit', (ev) => { ev.preventDefault(); submitEntry(editing); });
   if (editing) $('#btn-delete').addEventListener('click', () => deleteEntry(editing.date));
-  if (!editing) setTimeout(() => $('#f-weight').focus({ preventScroll: true }), 80);
+  const focus = state.addFocus; state.addFocus = null;
+  if (focus && $('#f-' + focus)) setTimeout(() => { const el = $('#f-' + focus); el.focus({ preventScroll: true }); el.scrollIntoView({ block: 'center' }); }, 80);
+  else if (!editing) setTimeout(() => $('#f-weight').focus({ preventScroll: true }), 80);
 }
 
 function lastMethod() {
@@ -698,13 +751,15 @@ async function submitEntry(editing) {
   const date = $('#f-date').value;
   if (!isValidISODate(date)) errs.push('Date invalide.');
   const vals = {};
-  const labels = { weight: 'poids', bodyFat: 'masse grasse', calories: 'apport calorique', protein: 'protéines', waist: 'tour de taille', steps: 'pas' };
+  const labels = { weight: 'poids', bodyFat: 'masse grasse', calories: 'apport calorique', protein: 'protéines', tdee: 'dépense (TDEE)', deficit: 'déficit', waist: 'tour de taille', steps: 'pas' };
   for (const k of Object.keys(labels)) {
     const v = num($('#f-' + k).value);
     if (Number.isNaN(v)) errs.push(`Valeur non numérique : ${labels[k]}.`);
     vals[k] = Number.isNaN(v) ? null : v;
   }
-  if (!isNum(vals.weight)) errs.push('Le poids est obligatoire.');
+  const hasText = $('#f-activity').value.trim() || $('#f-comment').value.trim();
+  if (!Object.values(vals).some(isNum) && !hasText) errs.push('Saisis au moins une valeur (poids, calories, déficit…).');
+  if (isNum(vals.bodyFat) && !isNum(vals.weight)) errs.push('La masse grasse nécessite le poids du même jour.');
   const box = $('#form-errors');
   if (errs.length) { box.innerHTML = errs.map(esc).join('<br>'); box.hidden = false; box.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
   box.hidden = true;
@@ -716,6 +771,8 @@ async function submitEntry(editing) {
     bfMethod: $('#f-bfMethod').value || null,
     calories: vals.calories,
     protein: vals.protein,
+    tdee: vals.tdee,
+    deficit: vals.deficit,
     waist: vals.waist,
     steps: vals.steps,
     activity: $('#f-activity').value.trim() || null,
@@ -734,7 +791,7 @@ async function submitEntry(editing) {
   const clash = state.entries.find((e) => e.date === date && (!editing || editing.date !== date));
   if (clash) {
     const ok = await confirmDialog('Une entrée existe déjà',
-      `<p>Une journée est déjà enregistrée le <b>${frDate(date)}</b> (${fmt(clash.weight)} kg${isNum(clash.bodyFat) ? `, ${fmt(clash.bodyFat)} %` : ''}).</p><p>Veux-tu la <b>remplacer</b> par cette saisie ?</p>`,
+      `<p>Une journée est déjà enregistrée le <b>${frDate(date)}</b> (${isNum(clash.weight) ? `${fmt(clash.weight)} kg` : 'sans pesée'}${isNum(clash.bodyFat) ? `, ${fmt(clash.bodyFat)} %` : ''}${isNum(clash.calories) ? `, ${fmt(clash.calories, 0)} kcal` : ''}).</p><p>Veux-tu la <b>remplacer</b> par cette saisie ?</p>`,
       'Remplacer', true);
     if (!ok) return;
   }
@@ -771,21 +828,22 @@ async function deleteEntry(date) {
 
 // ----------------------------------------------------------- Historique --
 function renderHistory(root) {
-  setTopbar({ title: 'Historique', actions: gearAction });
+  setTopbar({ title: 'Suivi', actions: gearAction });
   const tab = state.seg.history;
-  root.innerHTML = `${segmented('history', [['journal', 'Journal'], ['table', 'Tableau'], ['charts', 'Graphiques']], tab)}<div id="history-body"></div>`;
+  root.innerHTML = `${segmented('history', [['journal', 'Journal'], ['table', 'Tableau'], ['charts', 'Graphiques'], ['reports', 'Bilans']], tab)}<div id="history-body"></div>`;
   $$('[data-seg]', root).forEach((b) => b.addEventListener('click', () => { state.seg.history = b.dataset.seg; render(false); }));
   const body = $('#history-body', root);
   if (!state.model.ref) { body.innerHTML = '<div class="card empty"><p>Aucune donnée.</p><a class="btn btn-primary" href="#add">Ajouter une journée</a></div>'; return; }
   if (tab === 'table') renderTable(body);
   else if (tab === 'charts') renderCharts(body);
+  else if (tab === 'reports') renderReports(body);
   else renderJournal(body);
 }
 
 function entryValues(e) {
-  const der = deriveEntry(e, state.settings);
+  const der = deriveEntry(e, state.settings, state.model.weightAt(e.date));
   return `<div class="entry-vals">
-    <span><b>${fmt(e.weight)}</b> kg</span>
+    ${isNum(e.weight) ? `<span><b>${fmt(e.weight)}</b> kg</span>` : '<span class="muted">sans pesée</span>'}
     ${isNum(e.bodyFat) ? `<span><b>${fmt(e.bodyFat)}</b> % ${methodTag(e.bfMethod)}</span>` : ''}
     ${isNum(der.leanKg) ? `<span>MM ${fmt(der.leanKg)} kg</span>` : ''}
     ${isNum(e.calories) ? `<span>${fmt(e.calories, 0)} kcal</span>` : ''}
@@ -814,11 +872,12 @@ function renderJournal(body) {
     const sum = `${items.length} j · moy. ${fmt(mean(ws))} kg`;
     const rows = items.map(({ e, prev }) => {
       const warns = checkEntry(e, state.entries).filter((w) => !w.includes('futur'));
-      const dv = prev ? e.weight - prev.weight : null;
+      const dv = prev && isNum(e.weight) ? e.weight - prev.weight : null;
+      const der = deriveEntry(e, state.settings, state.model.weightAt(e.date));
       return `<a class="jrow" href="#add/${e.date}">
         <span class="jdate"><b>${frDate(e.date, { day: 'numeric', timeZone: 'UTC' })}</b><small>${frDate(e.date, { weekday: 'short', timeZone: 'UTC' })}</small></span>
-        <span class="jmain"><b>${fmt(e.weight)} kg</b>${deltaChip(dv)}
-          <span class="jtags">${isNum(e.bodyFat) ? `<span class="tag tag-${e.bfMethod || 'other'}">${fmt(e.bodyFat)} %</span>` : ''}${isNum(e.calories) ? `<span class="tag">${fmt(e.calories, 0)} kcal</span>` : ''}${isNum(e.protein) ? `<span class="tag">${fmt(e.protein, 0)} g</span>` : ''}${e.date === refDate ? '<span class="tag tag-ref">Référence</span>' : ''}${warns.length ? '<span class="tag tag-warn">à vérifier</span>' : ''}${e.comment ? '<span class="tag">note</span>' : ''}</span>
+        <span class="jmain">${isNum(e.weight) ? `<b>${fmt(e.weight)} kg</b>` : '<b class="muted">Sans pesée</b>'}${deltaChip(dv)}
+          <span class="jtags">${isNum(der.deficit) ? `<span class="tag">${der.deficit >= 0 ? 'déficit' : 'surplus'} ${fmt(Math.abs(der.deficit), 0)}${der.deficitSource === 'manual' ? ' (saisi)' : ''}</span>` : ''}${isNum(e.bodyFat) ? `<span class="tag tag-${e.bfMethod || 'other'}">${fmt(e.bodyFat)} %</span>` : ''}${isNum(e.calories) ? `<span class="tag">${fmt(e.calories, 0)} kcal</span>` : ''}${isNum(e.protein) ? `<span class="tag">${fmt(e.protein, 0)} g</span>` : ''}${e.date === refDate ? '<span class="tag tag-ref">Référence</span>' : ''}${warns.length ? '<span class="tag tag-warn">à vérifier</span>' : ''}${e.comment ? '<span class="tag">note</span>' : ''}</span>
         </span>${ICON.chevron}</a>`;
     }).join('');
     const out = section({ id: 'journal:' + k, title: frDate(k, { month: 'long', year: 'numeric', timeZone: 'UTC' }), summary: sum, open: first, cls: 'month' , body: `<div class="jlist">${rows}</div>` });
@@ -830,7 +889,13 @@ function renderJournal(body) {
 
 function renderTable(body) {
   const t = state.settings.table;
-  const rows = buildTable(state.model, t);
+  const all = buildTable(state.model, t);
+  // Affichage par tranches : seules les ~200 dernières lignes passées sont
+  // dessinées au départ (fluidité sur iPhone), le reste à la demande.
+  const limit = state.tableLimit || 200;
+  const past = all.filter((r) => r.date <= state.model.today).length;
+  const hidden = Math.max(0, past - limit);
+  const rows = hidden ? all.slice(hidden) : all;
   const cols = Object.keys(OPT_COLS).filter((k) => t.cols.includes(k));
   const periodBtns = [['all', 'Tout'], ['7', '7 j'], ['30', '30 j'], ['60', '60 j'], ['90', '90 j']];
   const cell = (r, k) => {
@@ -856,11 +921,12 @@ function renderTable(body) {
       <span><i class="dot proj"></i>Projection</span>
       <span><i class="tagm">m</i>MG modélisée</span>
     </div>
+    ${hidden ? `<button type="button" class="btn btn-ghost btn-block" id="t-more">Afficher ${Math.min(hidden, 200)} jours précédents (${hidden} masqués)</button>` : ''}
     <div class="table-wrap" id="table-wrap">
       <table class="data">
         <thead><tr><th>Date</th><th>Poids</th><th>MG est.</th><th>Perte cum.</th>${cols.map((k) => `<th>${OPT_COLS[k]}</th>`).join('')}</tr></thead>
         <tbody>${rows.map((r) => `
-          <tr class="r-${r.type}${r.date === today ? ' today' : ''}${r.date === state.model.ref.date ? ' ref' : ''}" ${r.type === 'real' ? `data-edit="${r.date}"` : ''}>
+          <tr class="r-${r.type}${r.date === today ? ' today' : ''}${r.date === state.model.ref.date ? ' ref' : ''}" ${r.type === 'real' || r.entry ? `data-edit="${r.date}"` : ''}>
             <td class="date"><i class="dot ${r.type === 'projection' ? 'proj' : r.type}"></i>${frDate(r.date, { day: '2-digit', month: '2-digit', year: '2-digit', timeZone: 'UTC' })}</td>
             <td class="w">${r.type === 'gap' ? `<span class="muted">${isNum(r.estimate) ? '≈' + fmt(r.estimate) : '—'}</span>` : fmt(r.weight)}</td>
             <td>${isNum(r.bf) ? `${fmt(r.bf)} %${r.bfSource === 'model' ? '<i class="tagm">m</i>' : ''}` : '<span class="muted">—</span>'}</td>
@@ -879,6 +945,8 @@ function renderTable(body) {
   $$('[data-col]', body).forEach((c) => c.addEventListener('change', () => {
     t.cols = $$('[data-col]', body).filter((x) => x.checked).map((x) => x.dataset.col); save();
   }));
+  const more = $('#t-more', body);
+  if (more) more.addEventListener('click', () => { state.tableLimit = limit + 200; render(false); });
   $$('[data-edit]', body).forEach((tr) => tr.addEventListener('click', () => { location.hash = '#add/' + tr.dataset.edit; }));
   const todayRow = $('tr.today', body) || $$('tr.r-real', body).pop();
   if (todayRow) $('#table-wrap', body).scrollTop = Math.max(0, todayRow.offsetTop - 120);
@@ -981,12 +1049,13 @@ function goalsLine(plan, m) {
 }
 
 function renderPlans(root) {
-  setTopbar({ title: 'Plans', actions: gearAction });
+  setTopbar({ title: 'Objectifs', actions: gearAction });
   const tab = state.seg.plans;
-  root.innerHTML = `${segmented('plans', [['list', 'Mes plans'], ['projection', 'Projection'], ['compare', 'Comparer']], tab)}<div id="plans-body"></div>`;
+  root.innerHTML = `${segmented('plans', [['progress', 'Progression'], ['list', 'Plans'], ['projection', 'Projection'], ['compare', 'Comparer']], tab)}<div id="plans-body"></div>`;
   $$('[data-seg]', root).forEach((b) => b.addEventListener('click', () => { state.seg.plans = b.dataset.seg; render(false); }));
   const body = $('#plans-body', root);
-  if (tab === 'projection') renderProjection(body);
+  if (tab === 'progress') renderProgress(body);
+  else if (tab === 'projection') renderProjection(body);
   else if (tab === 'compare') renderCompare(body);
   else renderPlanList(body);
 }
@@ -1097,7 +1166,7 @@ function renderPlanEditor(root) {
     state.draftKey = draftKey;
   }
   const p = state.draft;
-  setTopbar({ title: isNew ? 'Nouveau plan' : 'Modifier le plan', back: { href: '#plans', label: 'Plans' } });
+  setTopbar({ title: isNew ? 'Nouveau plan' : 'Modifier le plan', back: { href: '#plans', label: 'Objectifs' } });
   const isActive = existing && existing.id === s.activePlanId;
   const goalHas = (k) => p.goalType === k || p.goalType === 'both';
   root.innerHTML = `
@@ -1300,6 +1369,122 @@ async function savePlan(activate) {
   location.hash = '#plans';
 }
 
+// --------------------------------------------- Objectif : progression --
+// Deux mesures distinctes, jamais confondues : la progression RÉELLE (pesées)
+// et la progression du DÉFICIT CUMULÉ (journées saisies).
+function renderProgress(body) {
+  const m = state.model;
+  const plan = m.activePlan;
+  const o = buildObjective(m, todayISO());
+  const kpi = (label, value, sub = '') => row(label, value, sub);
+  if (!o) { body.innerHTML = `<div class="card empty"><p>Ajoute une pesée pour suivre ton objectif.</p><a class="btn btn-primary" href="#add">Ajouter une pesée</a></div>`; return; }
+  const head = `<a class="card plan-mini" href="#plan/${plan.id}">
+      <div><span class="label">Objectif actif${o.paused ? ' · <span class="tag tag-warn">en pause</span>' : ''}</span><b>${esc(plan.name)}</b><span class="muted small">${energyLine(plan, m.latest.weight)}</span></div>${ICON.chevron}
+    </a>`;
+  if (o.noTarget || !isNum(o.progress)) {
+    body.innerHTML = `${head}<div class="card empty"><p>Ce plan n’a pas de poids cible exploitable${o.noTarget ? '' : ' (poids de départ = cible)'}.</p><a class="btn btn-primary" href="#plan/${plan.id}">Définir un poids cible</a></div>`;
+    return;
+  }
+  const kg = (v) => `${fmt(Math.abs(v))} kg`;
+  const lossWord = o.dir > 0 ? 'perdu' : 'pris';
+  const pct = o.progress;
+  const state2 = o.remainingKg <= 0
+    ? (o.exceededKg > 0.05 ? `<span class="tag tag-ok">Objectif dépassé de ${fmt(o.exceededKg)} kg</span>` : '<span class="tag tag-ok">Objectif atteint</span>')
+    : '';
+  const reached = o.reachedAt ? `<p class="small">Atteint pour la première fois le <b>${frDate(o.reachedAt)}</b>${isNum(o.reachedEarlyBy) && o.reachedEarlyBy > 0 ? `, <b>${o.reachedEarlyBy} jour${o.reachedEarlyBy > 1 ? 's' : ''} avant l’échéance</b>` : ''}.</p>` : '';
+  const ahead = isNum(o.aheadDays) && o.remainingKg > 0
+    ? (Math.abs(o.aheadDays) < 1 ? 'Dans les temps' : o.aheadDays > 0 ? `En avance de ${o.aheadDays} j` : `En retard de ${-o.aheadDays} j`) : null;
+  const dSum = o.deficit;
+  const fat = o.fat.reliable
+    ? kpi('Masse grasse perdue', `${fmt(o.fat.lost)} / ${fmt(o.fat.toLose)} kg`, `mesures comparables du ${frDate(o.fat.from.date)} et du ${frDate(o.fat.to.date)}`)
+    : kpi('Masse grasse perdue', '<span class="muted">non affichée</span>', esc(o.fat.reason || 'données insuffisantes'));
+  body.innerHTML = `
+    ${head}
+    <div class="card obj-hero">
+      <div class="obj-ring">${ring(Math.min(100, Math.max(0, pct)), 112)}<span class="obj-pct ${pct > 100 ? 'over' : ''}">${fmt(pct, 0)}<small>%</small></span></div>
+      <div class="obj-text">
+        <b>${fmt(pct, 0)} % de ton objectif final accompli</b>
+        <span class="muted small">${fmt(o.startWeight)} kg → ${fmt(o.current)} kg · cible ${fmt(o.target)} kg</span>
+        ${state2}
+        <span class="muted small">Calculé sur ton poids réel (pesée du ${frDate(o.currentDate, { day: 'numeric', month: 'short', timeZone: 'UTC' })}).</span>
+      </div>
+    </div>
+    ${reached}
+    ${o.paused ? `<div class="banner">Objectif en pause depuis le ${frDate(plan.pauses.find((p) => !p.to).from)} : les jours de pause ne comptent pas dans le temps écoulé.</div>` : ''}
+    <div class="group">
+      <div class="group-title">Où j’en suis</div>
+      ${kpi(`Poids ${lossWord}`, `${fmt(o.lost * o.dir)} / ${kg(o.toLose)}`, o.remainingKg > 0 ? `reste ${kg(o.remainingKg)}` : 'cible atteinte')}
+      ${kpi('Déficit cumulé', `${fmt(dSum.sum, 0)} / ${fmt(o.deficitNeeded, 0)} kcal`, `${isNum(o.deficitPct) ? fmt(o.deficitPct, 0) + ' % du total nécessaire · ' : ''}${dSum.known} j connus${dSum.unknown ? `, ${dSum.unknown} j inconnus (non comptés)` : ''}${dSum.manual ? `, ${dSum.manual} saisi${dSum.manual > 1 ? 's' : ''} à la main` : ''}`)}
+      ${fat}
+      ${o.end ? kpi('Jours écoulés / disponibles', `${o.elapsed} / ${o.total} j`, `${fmt(o.timePct, 0)} % du temps${o.pausedDays ? ` · ${o.pausedDays} j de pause exclus` : ''}`) : kpi('Jours écoulés', `${o.elapsed} j`, 'aucune date de fin : ajoute une échéance au plan')}
+      ${o.end ? kpi('Jours restants', `${o.daysLeft} j`, `échéance le ${frDate(o.end)}`) : ''}
+      ${kpi('Déficit moyen réalisé', isNum(o.avgDeficit) ? `${fmt(o.avgDeficit, 0)} kcal/j` : '<span class="muted">inconnu</span>', isNum(o.recentDeficit) ? `${fmt(o.recentDeficit, 0)} kcal/j sur les ${o.recentN} derniers jours connus` : 'aucune journée avec calories ou déficit')}
+      ${o.end ? kpi('Déficit moyen nécessaire', isNum(o.deficitRequired) ? `${fmt(o.deficitRequired, 0)} kcal/j` : '—', o.remainingKg <= 0 ? 'objectif atteint' : `d’ici l’échéance · ${fmt(o.deficitRequiredTotal, 0)} kcal/j sur toute la période`) : ''}
+    </div>
+    <p class="footnote">Progression réelle = (poids de départ − poids actuel) ÷ (poids de départ − cible), non plafonnée. Le déficit cumulé est une <b>autre</b> mesure (somme des déficits journaliers connus ÷ kg à perdre × ${fmt(o.kcalPerKg, 0)}) : un écart entre les deux est normal (eau, glycogène, estimation du TDEE).</p>
+    <div class="card always"><h3>Réel, plan et projection</h3><div id="obj-chart"></div></div>
+    ${section({ id: 'obj:proj', title: 'Projections', summary: ahead || '', open: true, body: `
+      ${kpi('Poids théorique à la dernière pesée', isNum(o.planWeight) ? `${fmt(o.planWeight)} kg` : '—', `plan simulé jour par jour (TDEE recalculé selon le poids), au ${frDate(o.currentDate, { day: 'numeric', month: 'short', timeZone: 'UTC' })}`)}
+      ${kpi('Écart réel / théorique', isNum(o.gapToPlan) ? `${fmtSigned(o.gapToPlan)} kg` : '—', ahead || '')}
+      ${o.end && isNum(o.requiredToday) ? kpi('Trajectoire linéaire requise', `${fmt(o.requiredToday)} kg`, 'poids à avoir aujourd’hui pour une progression régulière') : ''}
+      ${kpi('Atteinte théorique (plan)', o.planReach ? frDate(o.planReach) : '—', o.end && isNum(o.planLateBy) ? (o.planLateBy > 0 ? `${o.planLateBy} j après l’échéance` : `${-o.planLateBy} j avant l’échéance`) : '')}
+      ${kpi('Atteinte au rythme réel', o.remainingKg <= 0 ? 'atteint' : o.realReach ? frDate(o.realReach) : '<span class="muted">rythme inconnu</span>', isNum(o.rate) && o.remainingKg > 0 ? `à ${fmt(o.rate, 0)} kcal/j de déficit réalisé${o.end && isNum(o.realLateBy) ? ` · ${o.realLateBy > 0 ? `${o.realLateBy} j de retard` : `${-o.realLateBy} j d’avance`}` : ''}` : '')}
+      ${o.end && isNum(o.realAtEnd) && o.remainingKg > 0 ? kpi('Poids à l’échéance au rythme réel', `${fmt(o.realAtEnd)} kg`, 'estimation') : ''}
+      <p class="muted small">Projections = estimations (≈ ${fmt(o.kcalPerKg, 0)} kcal/kg), séparées des mesures réelles. La perte réelle n’est jamais parfaitement linéaire.</p>` })}
+    ${section({ id: 'obj:manage', title: 'Gérer l’objectif', open: false, body: `
+      <div class="btn-row">
+        <a class="btn btn-tinted" href="#plan/${plan.id}">Modifier</a>
+        <button type="button" class="btn btn-ghost" id="obj-pause">${o.paused ? 'Reprendre' : 'Mettre en pause'}</button>
+      </div>
+      <p class="muted small">Modifier la date de fin, le poids cible ou le déficit prévu ne change jamais tes données enregistrées : l’ancienne version est archivée dans l’historique du plan.</p>
+      <div class="btn-row">
+        <button type="button" class="btn btn-ghost" data-goto-seg="list">Anciens objectifs</button>
+        <button type="button" class="btn btn-ghost" data-goto-seg="compare">Comparer des scénarios</button>
+      </div>` })}
+    ${estimateNote}`;
+  const from = o.start < m.planAnchor.date ? o.start : m.planAnchor.date;
+  const tEnd = [o.end, o.realReach, m.latest.date].filter(Boolean).sort().pop();
+  lineChart($('#obj-chart', body), { unit: ' kg', series: [
+    { name: 'Poids réel', color: C.real, kind: 'linedots', points: m.weighIns.filter((e) => e.date >= addDays(from, -7)).map((e) => ({ date: e.date, value: e.weight })), width: 1.5 },
+    { name: 'Plan théorique', color: C.plan, kind: 'line', dash: '5 4', points: m.plan.filter((x) => x.date <= tEnd).map((x) => ({ date: x.date, value: x.weight })) },
+    { name: 'Rythme réel (est.)', color: C.proj, kind: 'line', dash: '2 4', points: (o.realSim || []).filter((x) => x.date <= tEnd).map((x) => ({ date: x.date, value: x.weight })) },
+    { name: 'Cible', color: 'var(--good, var(--c3))', kind: 'line', dash: '1 3', points: [{ date: from, value: o.target }, { date: tEnd, value: o.target }] },
+  ] });
+  $('#obj-pause', body).addEventListener('click', () => togglePause(plan));
+  $$('[data-goto-seg]', body).forEach((b) => b.addEventListener('click', () => { state.seg.plans = b.dataset.gotoSeg; render(false); window.scrollTo(0, 0); }));
+}
+
+// Pause / reprise d'un objectif : n'affecte que le calendrier de l'objectif.
+async function togglePause(plan) {
+  const today = todayISO();
+  const p = state.settings.plans.find((x) => x.id === plan.id);
+  if (!p) return;
+  p.pauses = Array.isArray(p.pauses) ? p.pauses : [];
+  const open = p.pauses.find((x) => !x.to);
+  if (!open) {
+    const ok = await confirmDialog('Mettre l’objectif en pause ?', '<p>Les jours de pause ne comptent pas dans le temps écoulé. Tes saisies continuent d’être enregistrées normalement.</p>', 'Mettre en pause');
+    if (!ok) return;
+    p.pauses.push({ from: today });
+    toast('Objectif en pause');
+  } else {
+    open.to = today;
+    const n = Math.max(0, daysBetween(open.from, today));
+    if (p.endDate && n > 0) {
+      const shift = await confirmDialog('Reprendre l’objectif', `<p>La pause a duré <b>${n} jour${n > 1 ? 's' : ''}</b>. Décaler la date de fin du ${frDate(p.endDate)} au <b>${frDate(addDays(p.endDate, n))}</b> ?</p>`, 'Décaler', false);
+      if (shift) {
+        p.history = Array.isArray(p.history) ? p.history : [];
+        p.history.push({ at: new Date().toISOString(), params: Object.fromEntries(PLAN_FIELDS.map((k) => [k, p[k]])) });
+        p.endDate = addDays(p.endDate, n);
+      }
+    }
+    toast('Objectif repris');
+  }
+  p.pauses = p.pauses.filter((x) => !x.to || x.to > x.from);
+  p.updatedAt = new Date().toISOString();
+  await saveSettings();
+  render(false);
+}
+
 function renderProjection(body) {
   const m = state.model;
   const s = state.settings;
@@ -1404,16 +1589,16 @@ function renderCompare(body) {
 }
 
 // --------------------------------------------------------------- Bilans --
+// Bilans : intégrés à l'onglet Suivi (l'ancienne adresse #reports y mène)
 function renderReports(root) {
-  setTopbar({ title: 'Bilans', actions: gearAction });
   const m = state.model;
   const kind = state.seg.reports;
   const periods = listPeriods(m, kind);
   root.innerHTML = `
-    ${segmented('reports', [['week', 'Hebdomadaire'], ['month', 'Mensuel']], kind)}
+    ${segmented('reports', [['week', 'Hebdomadaire'], ['month', 'Mensuel']], kind, 'data-rseg')}
     <div class="list">${periods.length ? periods.map((p, i) => reportCard(buildReport(m, p), i === 0)).join('') : '<div class="card empty"><p>Aucune donnée.</p></div>'}</div>
     ${estimateNote}`;
-  $$('[data-seg]', root).forEach((b) => b.addEventListener('click', () => { state.seg.reports = b.dataset.seg; render(false); }));
+  $$('[data-rseg]', root).forEach((b) => b.addEventListener('click', () => { state.seg.reports = b.dataset.rseg; render(false); }));
 }
 
 function reportCard(r, open) {
@@ -1496,7 +1681,7 @@ function renderSettings(root) {
         <li>Aucune requête réseau : la politique de sécurité de la page (CSP <code>connect-src 'none'</code>) l’interdit techniquement.</li>
         <li>Toutes les ressources sont locales et mises en cache pour un usage hors ligne.</li>
         <li>Les sauvegardes ne quittent le téléphone que si tu choisis de les partager.</li>
-      </ul><p class="muted small">Version 2.1.0</p>` })}`;
+      </ul><p class="muted small">Version 2.2.0</p>` })}`;
 
   $$('[data-theme-opt]', root).forEach((b) => b.addEventListener('click', async () => {
     s.theme = b.dataset.themeOpt; applyTheme(); await db.setMeta('settings', s); render(false);
@@ -1574,13 +1759,14 @@ async function exportJSON() {
 }
 
 async function exportCSV() {
-  const cols = ['date', 'poids_kg', 'mg_pct', 'methode_mg', 'mg_kg', 'masse_maigre_kg', 'bmr_kcal', 'tdee_kcal', 'calories_kcal', 'deficit_kcal', 'proteines_g', 'tour_taille_cm', 'pas', 'activite', 'commentaire'];
+  const cols = ['date', 'poids_kg', 'mg_pct', 'methode_mg', 'mg_kg', 'masse_maigre_kg', 'bmr_kcal', 'tdee_kcal', 'calories_kcal', 'deficit_kcal', 'source_deficit', 'proteines_g', 'tour_taille_cm', 'pas', 'activite', 'commentaire'];
   const n = (v, d = 2) => (isNum(v) ? v.toFixed(d).replace('.', ',') : '');
   const q = (s) => (s ? `"${String(s).replace(/"/g, '""')}"` : '');
   const lines = [cols.join(';')];
   for (const e of sortEntries(state.entries)) {
-    const d = deriveEntry(e, state.settings);
-    lines.push([e.date, n(e.weight), n(e.bodyFat), q(BF_METHODS[e.bfMethod] || ''), n(d.fatKg), n(d.leanKg), n(d.bmr, 0), n(d.tdee, 0), n(e.calories, 0), n(d.deficit, 0), n(e.protein, 0), n(e.waist, 1), isNum(e.steps) ? e.steps : '', q(e.activity), q(e.comment)].join(';'));
+    const d = deriveEntry(e, state.settings, state.model.weightAt(e.date));
+    const src = { manual: 'saisi', tdee: 'tdee saisi - apport', computed: 'tdee estime - apport' }[d.deficitSource] || '';
+    lines.push([e.date, n(e.weight), n(e.bodyFat), q(BF_METHODS[e.bfMethod] || ''), n(d.fatKg), n(d.leanKg), n(d.bmr, 0), n(d.tdee, 0), n(e.calories, 0), n(d.deficit, 0), q(src), n(e.protein, 0), n(e.waist, 1), isNum(e.steps) ? e.steps : '', q(e.activity), q(e.comment)].join(';'));
   }
   await deliver(new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), `compo-historique-${todayISO()}.csv`);
   toast('Export CSV généré');
@@ -1592,14 +1778,14 @@ function validateBackup(data) {
   const entries = [];
   for (const e of data.entries) {
     if (!e || !isValidISODate(e.date)) throw new Error('Entrée avec une date invalide.');
-    if (!isNum(e.weight)) throw new Error(`Poids manquant le ${e.date}.`);
     if (seen.has(e.date)) throw new Error(`Date en double : ${e.date}.`);
     seen.add(e.date);
     const clean = {};
-    for (const k of ['date', 'weight', 'bodyFat', 'bfMethod', 'calories', 'protein', 'waist', 'steps', 'activity', 'comment', 'snapshot', 'createdAt', 'updatedAt']) {
+    for (const k of ['date', 'weight', 'bodyFat', 'bfMethod', 'calories', 'protein', 'tdee', 'deficit', 'waist', 'steps', 'activity', 'comment', 'snapshot', 'createdAt', 'updatedAt']) {
       if (e[k] !== undefined && e[k] !== null) clean[k] = e[k];
     }
-    for (const k of ['bodyFat', 'calories', 'protein', 'waist', 'steps']) if (k in clean && !isNum(clean[k])) delete clean[k];
+    for (const k of ['weight', 'bodyFat', 'calories', 'protein', 'tdee', 'deficit', 'waist', 'steps']) if (k in clean && !isNum(clean[k])) delete clean[k];
+    if (!isNum(clean.weight)) delete clean.bodyFat;
     if (clean.bfMethod && !BF_METHODS[clean.bfMethod]) clean.bfMethod = 'other';
     entries.push(clean);
   }
@@ -1619,7 +1805,7 @@ function validateBackup(data) {
       if (Object.keys(values).length) stats.push({ key: r.key, values, ...(r.updatedAt ? { updatedAt: String(r.updatedAt) } : {}) });
     }
   }
-  return { entries, settings: normalizeSettings(data.settings), stats };
+  return { entries, settings: normalizeSettings(data.settings, todayISO()), stats };
 }
 
 async function restoreFromFile(file) {
@@ -1681,5 +1867,5 @@ document.addEventListener('DOMContentLoaded', () => {
 // Utilitaires partagés avec les pages Discipline (discipline-page.js)
 export {
   state, $, $$, esc, num, inVal, ICON, section, segmented, stat, row, ring, lazyChart, drawOpenLazyCharts,
-  dialog, confirmDialog, toast, setTopbar, gearAction, render, saveSettings,
+  dialog, confirmDialog, toast, setTopbar, gearAction, render, saveSettings, reloadEntries,
 };

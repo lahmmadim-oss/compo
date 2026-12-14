@@ -429,7 +429,7 @@ table.data tr.ref td:first-child::after { content: "réf"; font-size: 0.6rem; co
 .detail-hero { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
 
 /* ===================================================== Barre d'onglets === */
-.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: grid; grid-template-columns: repeat(6, 1fr); height: calc(var(--tabbar-h) + var(--safe-b)); padding-bottom: var(--safe-b); background: var(--bar-bg); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); border-top: 0.5px solid var(--sep); }
+.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; display: grid; grid-template-columns: repeat(5, 1fr); height: calc(var(--tabbar-h) + var(--safe-b)); padding-bottom: var(--safe-b); background: var(--bar-bg); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); border-top: 0.5px solid var(--sep); }
 .tabbar a { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-size: 0.66rem; font-weight: 550; color: var(--text-3); transition: color .2s; }
 .tabbar svg { width: 25px; height: 25px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .tabbar a.active { color: var(--accent-text); }
@@ -559,3 +559,24 @@ dialog::backdrop { background: rgba(10, 6, 20, 0.45); backdrop-filter: blur(2px)
 h4 { font-size: 0.8rem; font-weight: 650; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; margin: 14px 0 2px; }
 @media (max-width: 360px) { .tabbar a { font-size: 0.6rem; } .tabbar svg { width: 23px; height: 23px; } }
 .live-row b .muted { font-size: 0.9rem; font-weight: 500; color: var(--text-3); }
+
+/* =============================================== Feuille « Ajouter » === */
+.quick-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 6px; }
+.quick-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 11px 12px; border: 0; border-radius: 18px; background: var(--fill-2, var(--fill)); color: var(--text); text-align: left; font: inherit; cursor: pointer; transition: transform .15s var(--ease), background-color .2s; }
+.quick-tile:active { transform: scale(0.96); }
+.quick-tile svg { width: 22px; height: 22px; padding: 6px; margin-bottom: 4px; border-radius: 10px; background: var(--accent-soft, color-mix(in srgb, var(--accent) 16%, transparent)); fill: none; stroke: var(--accent-text); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; box-sizing: content-box; }
+.quick-tile b { font-size: 0.9rem; line-height: 1.2; font-weight: 650; }
+.quick-tile small { color: var(--text-3); font-size: 0.74rem; line-height: 1.25; }
+dialog.quick .dialog-actions .btn { width: 100%; }
+
+/* ================================================== Objectif : héros === */
+.obj-hero { display: flex; align-items: center; gap: 18px; }
+.obj-ring { position: relative; flex: none; width: 112px; height: 112px; }
+.obj-ring .ring { width: 112px; height: 112px; }
+.obj-pct { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 1.9rem; font-weight: 720; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
+.obj-pct small { font-size: 0.5em; color: var(--text-2); margin-left: 1px; }
+.obj-pct.over { color: var(--good, var(--accent-text)); }
+.obj-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.obj-text b { font-size: 1.05rem; line-height: 1.25; }
+.tag-ok { color: var(--good, #1f9d55); background: color-mix(in srgb, var(--good, #1f9d55) 14%, transparent); align-self: flex-start; }
+.tag-bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 13%, transparent); }

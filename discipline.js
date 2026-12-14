@@ -1,12 +1,17 @@
 // Score de discipline : module pur (aucun accès au DOM ni au stockage).
 //
 // Règles fondamentales :
-//  - une statistique non renseignée est EXCLUE du calcul (jamais un échec) ;
-//  - une statistique non applicable (non prévue, sans objectif) est exclue ;
-//  - une statistique renseignée et ratée rapporte 0 point mais compte dans le
-//    total possible : c'est ainsi qu'elle fait baisser le score ;
-//  - score = points obtenus ÷ points possibles des seuls indicateurs
-//    renseignés et applicables × 100.
+//  - chaque statistique a un programme (facultatif, tous les jours, jours
+//    choisis, N fois par semaine), daté : un changement de programme ne
+//    s'applique qu'à partir de sa date, jamais rétroactivement ;
+//  - facultative non renseignée : EXCLUE (aucune pénalité) ;
+//  - prévue et réalisée : points ; prévue et non réalisée : 0 point mais
+//    compte dans le total possible (c'est ainsi qu'elle fait baisser le score) ;
+//  - prévue et non renseignée une fois la journée (ou la période) terminée :
+//    comptée comme non réalisée ; la période en cours n'est jamais pénalisée
+//    prématurément (statut « en cours ») ;
+//  - non prévue ce jour-là : n'influence jamais le score ;
+//  - score = points obtenus ÷ points possibles des indicateurs comptés × 100.
 import { isNum, fmt, addDays, daysBetween, weekStart, monthStart, monthEnd, mean } from './calc.js';
 
 export const CATEGORIES = {
@@ -33,6 +38,7 @@ export const TYPES = {
 export const FREQUENCIES = { daily: 'Quotidienne', weekly: 'Hebdomadaire', monthly: 'Mensuelle' };
 export const GOAL_KINDS = { min: 'Au moins', max: 'Au plus', range: 'Entre', done: 'Réalisé', none: 'Sans objectif' };
 export const SCORINGS = { proportional: 'Proportionnelle', binary: 'Tout ou rien', none: 'Suivi sans score' };
+export const SCHEDULE_MODES = { optional: 'Facultative', every: 'Prévue chaque jour', days: 'Jours choisis', times: 'N fois par semaine' };
 export const IMPORTANCE = { 0.5: 'Faible', 1: 'Normale', 1.5: 'Haute', 2: 'Essentielle' };
 export const WEEKDAYS = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'];
 
@@ -50,7 +56,7 @@ const T = (key, name, category, type, unit, o = {}) => ({
   scoring: o.scoring || (o.goal && o.goal.kind && o.goal.kind !== 'none' ? 'proportional' : 'none'),
   points: o.points ?? 10,
   source: o.source || null,
-  schedule: o.schedule || { mode: 'always', days: [] },
+  schedule: o.schedule || { mode: 'optional', days: [], times: 3, from: null },
   hint: o.hint || '',
 });
 
@@ -109,7 +115,7 @@ export function statFromTemplate(tpl, over = {}) {
   return normalizeStat({
     id: 'lib:' + tpl.key, name: tpl.name, category: tpl.category, type: tpl.type, unit: tpl.unit,
     frequency: tpl.frequency, goal: { ...tpl.goal }, scoring: tpl.scoring, points: tpl.points,
-    importance: 1, required: false, source: tpl.source, schedule: { ...tpl.schedule, days: [...tpl.schedule.days] },
+    importance: 1, required: false, source: tpl.source, schedule: { ...tpl.schedule, days: [...tpl.schedule.days] }, validate: 100,
     visible: true, archived: false, createdAt: now, ...over,
   });
 }
@@ -119,12 +125,29 @@ export function newCustomStat(over = {}) {
     id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     name: '', category: 'custom', type: 'int', unit: '', frequency: 'daily',
     goal: { kind: 'min', value: null }, scoring: 'proportional', points: 10, importance: 1,
-    required: false, source: null, schedule: { mode: 'always', days: [] }, visible: true, archived: false,
+    required: false, source: null, schedule: { mode: 'optional', days: [], times: 3, from: null }, validate: 100, visible: true, archived: false,
     createdAt: new Date().toISOString(), ...over,
   });
 }
 
-export function normalizeStat(s) {
+const cleanDays = (d) => [...new Set((Array.isArray(d) ? d : []).map(Number).filter((x) => Number.isInteger(x) && x >= 0 && x <= 6))].sort();
+const isDate = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
+
+// Programme normalisé. Ancien format v2.1 : 'always' (= facultatif : seul ce
+// qui est renseigné comptait) et 'days' (appliqué à partir d'aujourd'hui pour
+// ne jamais pénaliser rétroactivement des jours passés non renseignés).
+export function normalizeSchedule(sc, today = null) {
+  const x = sc && typeof sc === 'object' ? sc : {};
+  let mode = SCHEDULE_MODES[x.mode] ? x.mode : 'optional';
+  let from = isDate(x.from) ? x.from : null;
+  if (x.mode === 'days' && !('from' in x)) from = today; // migration v2.1
+  const days = cleanDays(x.days);
+  const times = Number.isInteger(Number(x.times)) && x.times >= 1 && x.times <= 7 ? Number(x.times) : 3;
+  if (mode === 'days' && !days.length) mode = 'optional';
+  return { mode, days, times, from };
+}
+
+export function normalizeStat(s, today = null) {
   const out = {
     id: String(s.id), name: String(s.name || '').slice(0, 60),
     category: CATEGORIES[s.category] ? s.category : 'custom',
@@ -137,7 +160,9 @@ export function normalizeStat(s) {
     importance: IMPORTANCE[s.importance] ? Number(s.importance) : 1,
     required: !!s.required,
     source: s.source && (ENTRY_SOURCES[s.source] || DERIVED_SOURCES.includes(s.source)) ? s.source : null,
-    schedule: { mode: s.schedule && s.schedule.mode === 'days' ? 'days' : 'always', days: Array.isArray(s.schedule && s.schedule.days) ? s.schedule.days.filter((d) => d >= 0 && d <= 6) : [] },
+    schedule: normalizeSchedule(s.schedule, today),
+    scheduleHistory: (Array.isArray(s.scheduleHistory) ? s.scheduleHistory : []).map((h) => normalizeSchedule(h, today)).filter((h) => h.from).sort((a, b) => (a.from < b.from ? -1 : 1)),
+    validate: isNum(s.validate) && s.validate > 0 && s.validate <= 100 ? s.validate : 100,
     visible: s.visible !== false,
     archived: !!s.archived,
     createdAt: s.createdAt || null,
@@ -153,6 +178,10 @@ export function normalizeStat(s) {
   // DERIVED / entrées : fréquence fixe
   if (ENTRY_SOURCES[out.source] || ['fatKg', 'leanKg'].includes(out.source)) out.frequency = 'daily';
   if (out.source === 'weighIns') { out.frequency = 'weekly'; out.type = 'int'; }
+  // Jours choisis / N fois par semaine : seulement pour les statistiques quotidiennes
+  const fixSched = (h) => { if (out.frequency !== 'daily' && (h.mode === 'days' || h.mode === 'times')) h.mode = 'every'; };
+  fixSched(out.schedule); out.scheduleHistory.forEach(fixSched);
+  if (out.schedule.from) out.scheduleHistory = out.scheduleHistory.filter((h) => h.from < out.schedule.from);
   return out;
 }
 
@@ -164,13 +193,13 @@ export function defaultDiscipline() {
   };
 }
 
-export function normalizeDiscipline(d) {
+export function normalizeDiscipline(d, today = null) {
   const def = defaultDiscipline();
   if (!d || typeof d !== 'object') return def;
   const seen = new Set();
   const stats = (Array.isArray(d.stats) ? d.stats : def.stats)
     .filter((s) => s && s.id && !seen.has(s.id) && seen.add(s.id))
-    .map(normalizeStat);
+    .map((s) => normalizeStat(s, today));
   return {
     stats,
     threshold: isNum(d.threshold) && d.threshold >= 0 && d.threshold <= 100 ? d.threshold : 70,
@@ -269,41 +298,133 @@ export function ratioOf(stat, v, g) {
 
 export function maxPoints(stat) { return stat.points * (stat.importance || 1); }
 
+// Programme en vigueur à une date : le dernier programme dont la date de début
+// est ≤ date ; avant toute date de début, la statistique est facultative.
+const OPTIONAL = { mode: 'optional', days: [], times: 3, from: null };
+export function scheduleAt(stat, date) {
+  const sc = stat.schedule;
+  if (!sc.from || sc.from <= date) return sc;
+  for (let i = stat.scheduleHistory.length - 1; i >= 0; i--) if (stat.scheduleHistory[i].from <= date) return stat.scheduleHistory[i];
+  return OPTIONAL;
+}
+export function scheduleLabel(sc) {
+  if (!sc || sc.mode === 'optional') return 'Facultative';
+  if (sc.mode === 'every') return 'Prévue chaque jour';
+  if (sc.mode === 'days') return 'Prévue ' + sc.days.map((d) => WEEKDAYS[d]).join(', ');
+  return `${sc.times} fois par semaine`;
+}
+
+// Fin de la période d'une statistique (le jour, la semaine ou le mois)
+function periodEnd(stat, date) {
+  if (stat.frequency === 'weekly') return addDays(weekStart(date), 6);
+  if (stat.frequency === 'monthly') return monthEnd(date);
+  return date;
+}
+const validOf = (stat) => (stat.validate || 100) / 100 - 1e-9;
+
 // Évalue une statistique pour une date (jour ou période selon sa fréquence).
-// status : 'scored' (compte), 'excluded' (ne compte pas, avec raison), 'info'
-// (suivie sans score).
+// status :
+//   'scored'   compte dans le score (outcome 'done' | 'partial' | 'missed') ;
+//   'pending'  prévue, période en cours, pas encore atteinte : pas de pénalité ;
+//   'excluded' ne compte pas (raison donnée) ;
+//   'weekly'   objectif « N fois par semaine » : compté dans le score de la semaine ;
+//   'info'     suivie sans score.
 export function evaluate(stat, date, ctx) {
   const { value, from } = valueOf(stat, date, ctx);
-  const base = { id: stat.id, name: stat.name, category: stat.category, stat, value, from, date, key: keyFor(stat, date) };
+  const sch = scheduleAt(stat, date);
+  const base = { id: stat.id, name: stat.name, category: stat.category, stat, value, from, date, key: keyFor(stat, date), schedule: sch };
   const max = maxPoints(stat);
   if (stat.goal.kind === 'none' || stat.scoring === 'none' || max === 0) return { ...base, status: 'info', reason: 'Suivi sans score' };
-  if (stat.type === 'bool') {
-    if (isEmptyValue(value)) return { ...base, status: 'excluded', reason: 'Non renseigné' };
-    if (value === 'unplanned') return { ...base, status: 'excluded', reason: 'Non prévu ce jour' };
-    const scheduled = stat.frequency !== 'daily' || stat.schedule.mode === 'always' || stat.schedule.days.includes(weekdayIndex(date));
-    if (value === false && !scheduled) return { ...base, status: 'excluded', reason: 'Non prévu au programme : pas de pénalité' };
-    const ok = value === true;
-    return { ...base, status: 'scored', goal: { kind: 'done' }, ratio: ok ? 1 : 0, earned: ok ? max : 0, max, offSchedule: ok && !scheduled };
+  const empty = isEmptyValue(value) || (stat.type !== 'bool' && !isNum(value));
+  if (stat.type === 'bool' && value === 'unplanned') return { ...base, status: 'excluded', reason: 'Marqué « non prévu » ce jour : aucun effet' };
+  const g = stat.type === 'bool' ? { kind: 'done' } : goalOf(stat, date, ctx);
+  if (stat.type !== 'bool' && (!isNum(g.value) || (g.kind === 'range' && !isNum(g.value2)))) return { ...base, status: 'excluded', reason: g.fromPlan ? 'Pas d’objectif dans le plan actif' : 'Pas d’objectif défini' };
+  const raw = empty ? null : stat.type === 'bool' ? (value === true ? 1 : 0) : ratioOf({ ...stat, scoring: 'proportional' }, value, g);
+  const done = raw !== null && raw >= validOf(stat);
+  if (sch.mode === 'times') return { ...base, status: 'weekly', goal: g, done, reason: `Objectif ${sch.times}×/semaine : compté dans le score de la semaine` };
+  const planned = sch.mode === 'every' || (sch.mode === 'days' && sch.days.includes(weekdayIndex(date)));
+  if (sch.mode === 'days' && !planned) {
+    return { ...base, status: 'excluded', goal: g, bonus: done, reason: done ? 'Réalisé hors programme : bonus, sans effet sur le score' : 'Non prévu ce jour : aucun effet sur le score' };
   }
-  const g = goalOf(stat, date, ctx);
-  if (!isNum(g.value) || (g.kind === 'range' && !isNum(g.value2))) return { ...base, status: 'excluded', reason: g.fromPlan ? 'Pas d’objectif dans le plan actif' : 'Pas d’objectif défini' };
-  if (isEmptyValue(value) || !isNum(value)) return { ...base, status: 'excluded', reason: 'Non renseigné', goal: g };
-  if (stat.source === 'weighIns') {
-    const ws = weekStart(date); const we = addDays(ws, 6);
+  const ended = periodEnd(stat, date) < ctx.today;
+  if (empty) {
+    if (!planned) return { ...base, status: 'excluded', goal: g, reason: 'Non renseigné (facultative) : aucune pénalité' };
+    if (!ended) return { ...base, status: 'pending', goal: g, reason: stat.frequency === 'daily' ? 'Prévu aujourd’hui, pas encore renseigné : la journée est en cours' : 'Prévu, période en cours : pas encore pénalisé' };
+    return { ...base, status: 'scored', goal: g, ratio: 0, earned: 0, max, outcome: 'missed', unfilled: true, reason: 'Prévu, non renseigné : compté comme non réalisé' };
+  }
+  if (stat.source === 'weighIns' && !planned) {
+    const ws = weekStart(date);
     let tracked = false;
     for (let i = 0; i < 7 && !tracked; i++) { const d = addDays(ws, i); if (ctx.entryByDate.has(d) || ctx.records.has(d)) tracked = true; }
     if (!tracked) return { ...base, status: 'excluded', reason: 'Semaine non suivie', goal: g };
-    if (we >= ctx.today && value < g.value) return { ...base, status: 'excluded', reason: 'Semaine en cours', goal: g };
   }
-  const ratio = ratioOf(stat, value, g);
-  return { ...base, status: 'scored', goal: g, ratio, earned: ratio * max, max };
+  // Période en cours : un objectif « au moins » pas encore atteint peut encore l'être
+  const canStillRise = stat.type !== 'bool' && (g.kind === 'min' || (g.kind === 'range' && value < Math.min(g.value, g.value2)));
+  if (!ended && !done && canStillRise) return { ...base, status: 'pending', goal: g, progress: raw, reason: 'En cours : pas encore pénalisé' };
+  const ratio = stat.scoring === 'binary' ? (done ? 1 : 0) : raw;
+  return { ...base, status: 'scored', goal: g, ratio, earned: ratio * max, max, outcome: done ? 'done' : ratio > 0 ? 'partial' : 'missed' };
+}
+
+// Objectif « N fois par semaine » d'une statistique quotidienne, évalué sur la
+// semaine (lundi ws) : atteint dès que N jours sont réalisés ; sinon compté à
+// la fin de la semaine, au prorata (séances réalisées ÷ séances prévues).
+export function evaluateTimes(stat, ws, ctx) {
+  const we = addDays(ws, 6);
+  const sch = scheduleAt(stat, we < ctx.today ? we : ctx.today);
+  if (sch.mode !== 'times' || stat.goal.kind === 'none' || stat.scoring === 'none') return null;
+  const max = maxPoints(stat);
+  const doneDays = [];
+  for (let i = 0; i < 7; i++) {
+    const d = addDays(ws, i);
+    if (d > ctx.today) break;
+    if (sch.from && d < sch.from) continue;
+    const it = evaluate(stat, d, ctx);
+    if (it.done) doneDays.push(d);
+  }
+  const n = doneDays.length; const target = sch.times;
+  const base = { id: stat.id + '#w', name: stat.name, category: stat.category, stat, value: n, target, doneDays, date: ws, key: 'W:' + ws, schedule: sch, times: true, goal: { kind: 'times', value: target } };
+  if (n >= target) return { ...base, status: 'scored', ratio: 1, earned: max, max, outcome: 'done' };
+  if (we >= ctx.today) return { ...base, status: 'pending', progress: n / target, reason: `${n}/${target} cette semaine, semaine en cours : pas encore pénalisé` };
+  const ratio = n / target;
+  return { ...base, status: 'scored', ratio, earned: ratio * max, max, outcome: ratio > 0 ? 'partial' : 'missed', reason: `${n}/${target} sur la semaine` };
 }
 
 export function aggregate(items) {
   const scored = items.filter((i) => i.status === 'scored');
   const earned = scored.reduce((a, i) => a + i.earned, 0);
   const max = scored.reduce((a, i) => a + i.max, 0);
-  return { earned, max, score: max > 0 ? (earned / max) * 100 : null, n: scored.length, items };
+  const done = scored.filter((i) => i.outcome === 'done').length;
+  const pending = items.filter((i) => i.status === 'pending').length;
+  return {
+    earned, max, score: max > 0 ? (earned / max) * 100 : null, n: scored.length, items,
+    counts: { planned: scored.length + pending, done, missed: scored.length - done, pending },
+  };
+}
+
+// Explication précise d'un score : score = 100 − somme des pertes, chaque
+// perte = points non obtenus ÷ points possibles comptés × 100. Et, par rapport
+// à une période de référence, les indicateurs qui ont changé.
+export function explain(cur, prev = null) {
+  const losses = cur.max > 0 ? cur.items.filter((i) => i.status === 'scored' && i.earned < i.max - 1e-9)
+    .map((i) => ({ item: i, pts: ((i.max - i.earned) / cur.max) * 100 })).sort((a, b) => b.pts - a.pts) : [];
+  const changes = [];
+  if (prev) {
+    const st = (i) => (!i ? 'absent' : i.status === 'scored' ? (i.ratio >= 1 - 1e-9 ? 'full' : 'lost') : i.status);
+    const pm = new Map(prev.items.map((i) => [i.id, i]));
+    const ids = new Set([...pm.keys(), ...cur.items.map((i) => i.id)]);
+    const cm = new Map(cur.items.map((i) => [i.id, i]));
+    for (const id of ids) {
+      const a = pm.get(id); const b = cm.get(id);
+      const sa = st(a); const sb = st(b);
+      const ra = a && a.status === 'scored' ? a.ratio : null; const rb = b && b.status === 'scored' ? b.ratio : null;
+      if (sa === sb && (ra === rb || (ra !== null && rb !== null && Math.abs(ra - rb) < 0.005))) continue;
+      if (ra === null && rb === null) continue;
+      const effect = rb !== null && (ra === null ? rb < (prev.score ?? 100) / 100 : rb < ra) ? 'down'
+        : rb === null ? ((ra ?? 1) < (cur.score ?? 100) / 100 ? 'up' : 'down') : 'up';
+      changes.push({ id, name: (b || a).name, before: a, after: b, effect });
+    }
+  }
+  return { losses, changes, delta: prev && prev.score !== null && cur.score !== null ? cur.score - prev.score : null };
 }
 
 // ----------------------------------------------------- Construction -------
@@ -322,6 +443,9 @@ export function buildDiscipline({ discipline, records = [], entries = [], today,
 
   const dayDates = [...ctx.records.keys()].filter((k) => /^\d{4}-/.test(k));
   for (const e of entries) dayDates.push(e.date);
+  // Un programme daté (non facultatif) fait commencer l'historique à sa date
+  for (const st of stats) for (const h of [st.schedule, ...st.scheduleHistory]) if (h.mode !== 'optional' && h.from && h.from <= today) dayDates.push(h.from);
+  if (stats.some((st) => st.schedule.mode !== 'optional' && !st.schedule.from)) dayDates.push(today);
   const first = dayDates.length ? dayDates.reduce((a, b) => (a < b ? a : b)) : null;
 
   const dayCache = new Map();
@@ -333,10 +457,15 @@ export function buildDiscipline({ discipline, records = [], entries = [], today,
   if (first) for (let d = first; d <= today; d = addDays(d, 1)) days.push(day(d));
   const scoredDays = days.filter((d) => d.score !== null);
 
+  const timesCache = new Map();
+  const weekItemsOf = (ws) => {
+    if (!timesCache.has(ws)) timesCache.set(ws, [...weekly.map((s) => evaluate(s, ws, ctx)), ...daily.map((s) => evaluateTimes(s, ws, ctx)).filter(Boolean)]);
+    return timesCache.get(ws);
+  };
   const week = (date) => {
     const ws = weekStart(date);
     const ds = []; for (let i = 0; i < 7; i++) { const d = addDays(ws, i); if (d <= today) ds.push(day(d)); }
-    const wItems = weekly.map((s) => evaluate(s, ws, ctx));
+    const wItems = weekItemsOf(ws);
     const agg = aggregate([...ds.flatMap((d) => d.items), ...wItems]);
     return { start: ws, end: addDays(ws, 6), days: ds, weekItems: wItems, ...agg, trackedDays: ds.filter((d) => d.score !== null).length };
   };
@@ -344,7 +473,7 @@ export function buildDiscipline({ discipline, records = [], entries = [], today,
     const ms = monthStart(date); const me = monthEnd(date);
     const ds = []; for (let d = ms; d <= me && d <= today; d = addDays(d, 1)) ds.push(day(d));
     const wItems = [];
-    for (let ws = weekStart(ms); ws <= me; ws = addDays(ws, 7)) if (ws >= ms && ws <= today) wItems.push(...weekly.map((s) => evaluate(s, ws, ctx)));
+    for (let ws = weekStart(ms); ws <= me; ws = addDays(ws, 7)) if (ws >= ms && ws <= today) wItems.push(...weekItemsOf(ws));
     const mItems = monthly.map((s) => evaluate(s, ms, ctx));
     const agg = aggregate([...ds.flatMap((d) => d.items), ...wItems, ...mItems]);
     return { start: ms, end: me, days: ds, weekItems: wItems, monthItems: mItems, ...agg, trackedDays: ds.filter((d) => d.score !== null).length };
@@ -385,7 +514,7 @@ export function buildDiscipline({ discipline, records = [], entries = [], today,
     const res = {};
     const add = (it) => { if (it.status !== 'scored') return; const c = (res[it.category] ||= { earned: 0, max: 0, n: 0 }); c.earned += it.earned; c.max += it.max; c.n++; };
     for (const d of days) if (d.date >= fromD && d.date <= toD) d.items.forEach(add);
-    for (let ws = weekStart(fromD); ws <= toD; ws = addDays(ws, 7)) weekly.forEach((s) => add(evaluate(s, ws, ctx)));
+    for (let ws = weekStart(fromD); ws <= toD; ws = addDays(ws, 7)) weekItemsOf(ws).forEach(add);
     return res;
   };
   const c30 = catWindow(addDays(today, -29), today);
@@ -398,7 +527,22 @@ export function buildDiscipline({ discipline, records = [], entries = [], today,
     prev: cPrev[k] && cPrev[k].max ? (cPrev[k].earned / cPrev[k].max) * 100 : null,
   })).filter((c) => c.stats > 0);
 
+  // Compteurs sur une fenêtre glissante (jours + objectifs hebdomadaires terminés dans la fenêtre)
+  const countsOver = (n) => {
+    const from = addDays(today, -(n - 1));
+    const c = { planned: 0, done: 0, missed: 0, pending: 0 };
+    const addC = (k) => { c.planned += k.planned; c.done += k.done; c.missed += k.missed; c.pending += k.pending; };
+    for (const d of days) if (d.date >= from) addC(d.counts);
+    for (let ws = weekStart(from); ws <= today; ws = addDays(ws, 7)) {
+      const items = weekItemsOf(ws).filter((i) => addDays(ws, 6) >= from);
+      addC(aggregate(items).counts);
+    }
+    return c;
+  };
+  const prevScored = (date) => { for (let i = scoredDays.length - 1; i >= 0; i--) if (scoredDays[i].date < date) return scoredDays[i]; return null; };
+
   return {
+    countsOver, prevScored, weekItemsOf,
     ctx, stats, daily, weekly, monthly, days, scoredDays, day, week, month,
     current: latest, avg7: avgOver(7), avg30: avgOver(30), avgAll: { value: mean(scoredDays.map((d) => d.score)), n: scoredDays.length },
     best: bestDay, trackedDays: scoredDays.length,

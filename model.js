@@ -82,6 +82,7 @@ export function newPlan(over = {}, today = todayISO()) {
     createdAt: now,
     updatedAt: now,
     history: [],
+    pauses: [], // [{ from, to }] : périodes de pause de l'objectif
     ...over,
   };
 }
@@ -106,7 +107,12 @@ export function planFromLegacy(proj, settings) {
 
 // Fusionne des paramètres partiels avec les valeurs par défaut et migre
 // l'ancien format sans rien perdre.
-export function normalizeSettings(s) {
+const NORMALIZED = Symbol('normalized');
+
+// today : date de migration (planifications Discipline existantes).
+// Un objet déjà normalisé est renvoyé tel quel (évite des recalculs inutiles).
+export function normalizeSettings(s, today = null) {
+  if (s && s[NORMALIZED]) return s;
   const d = defaultSettings();
   const out = { ...d, ...(s || {}) };
   out.table = { ...d.table, ...((s && s.table) || {}) };
@@ -124,12 +130,14 @@ export function normalizeSettings(s) {
   } else {
     out.plans = out.plans.map((p) => newPlan(p));
   }
+  for (const p of out.plans) if (!Array.isArray(p.pauses)) p.pauses = [];
   if (!out.plans.some((p) => p.id === out.activePlanId && !p.archived)) {
     out.activePlanId = (out.plans.find((p) => !p.archived) || out.plans[0]).id;
   }
   if (!Array.isArray(out.planLog)) out.planLog = [];
   delete out.projection;
-  out.discipline = normalizeDiscipline(s && s.discipline);
+  out.discipline = normalizeDiscipline(s && s.discipline, today);
+  Object.defineProperty(out, NORMALIZED, { value: true, enumerable: false });
   return out;
 }
 
@@ -212,6 +220,13 @@ export function buildModel(entries, settingsIn, today = todayISO(), planOverride
   const f = leanLossFraction(plan);
 
   const m = { settings, today, sorted, weighIns, byDate, ref, latest, pp, f, activePlan: plan, endDate: null };
+  // Poids de référence d'une date : pesée du jour, sinon la précédente, sinon la suivante
+  m.weightAt = (date) => {
+    let lo = 0; let hi = weighIns.length - 1; let best = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (weighIns[mid].date <= date) { best = mid; lo = mid + 1; } else hi = mid - 1; }
+    if (best >= 0) return weighIns[best].weight;
+    return weighIns.length ? weighIns[0].weight : null;
+  };
   if (!ref) return m;
 
   m.refLean = isNum(ref.bodyFat) ? leanMassKg(ref.weight, ref.bodyFat) : null;
@@ -297,7 +312,7 @@ export function buildTable(m, { period = 'all', future = true, gaps = true } = {
         bmr: der.bmr, tdee: der.tdee, kcal: e.calories ?? null, deficit: der.deficit,
         protein: e.protein ?? null, entry: e,
       };
-    } else if (d > m.latest.date) {
+    } else if (d > m.latest.date && !e) {
       const p = m.projByDate.get(d);
       if (!p) continue;
       const mc = modelBF(m, d, p.weight);
@@ -313,12 +328,12 @@ export function buildTable(m, { period = 'all', future = true, gaps = true } = {
         const sim = simulate({ startDate: anchor.date, startWeight: anchor.weight, endDate: m.latest.date, ...m.pp, kcalForDate });
         anchorSim = new Map(sim.map((s) => [s.date, s]));
       }
-      const s = anchorSim.get(d);
+      const s = anchorSim.get(d) || m.projByDate.get(d);
       row = {
         date: d, type: 'gap', weight: null, estimate: s ? s.weight : null,
-        bf: null, fatKg: null, leanKg: null, bmr: s ? s.bmr : null, tdee: s ? s.tdee : null,
+        bf: null, fatKg: null, leanKg: null, bmr: s ? s.bmr : null, tdee: e && isNum(e.tdee) ? e.tdee : s ? s.tdee : null,
         kcal: e && isNum(e.calories) ? e.calories : null,
-        deficit: e && isNum(e.calories) && s ? s.tdee - e.calories : null,
+        deficit: e ? deriveEntry(e, m.settings, s ? s.weight : m.weightAt(d)).deficit : null,
         protein: e && isNum(e.protein) ? e.protein : null, entry: e || null,
       };
     }
@@ -434,7 +449,8 @@ export function buildDashboard(m) {
   const pr = last7.filter((e) => isNum(e.protein));
   d.kcal7 = mean(kc.map((e) => e.calories)); d.kcal7n = kc.length;
   d.prot7 = mean(pr.map((e) => e.protein)); d.prot7n = pr.length;
-  d.deficit7 = mean(kc.map((e) => deriveEntry(e, s).deficit));
+  const def7 = last7.map((e) => deriveEntry(e, s, m.weightAt(e.date)).deficit).filter(isNum);
+  d.deficit7 = mean(def7); d.deficit7n = def7.length;
 
   const plan = m.planByDate && m.planByDate.get(m.latest.date);
   d.planAtLatest = plan ? plan.weight : null;
@@ -478,7 +494,8 @@ export function buildReport(m, { kind, start, end }) {
   const pr = inRange.filter((e) => isNum(e.protein));
   r.kcal = mean(kc.map((e) => e.calories)); r.kcalN = kc.length;
   r.prot = mean(pr.map((e) => e.protein)); r.protN = pr.length;
-  r.deficit = mean(kc.map((e) => deriveEntry(e, s).deficit));
+  const defs = inRange.map((e) => deriveEntry(e, s, m.weightAt(e.date)).deficit).filter(isNum);
+  r.deficit = mean(defs); r.deficitN = defs.length;
   const ws = inRange.filter((e) => isNum(e.waist));
   if (ws.length >= 2) r.waistDelta = ws[ws.length - 1].waist - ws[0].waist;
   if (ws.length) { r.waistFirst = ws[0]; r.waistLast = ws[ws.length - 1]; }
@@ -521,4 +538,128 @@ function reportSentences(r) {
   }
   if (isNum(r.waistDelta)) t.push(`Tour de taille : ${fmtSigned(r.waistDelta)} cm.`);
   return t;
+}
+
+// ------------------------------------------------- Objectif à échéance ---
+// Mesure la progression vers l'objectif final du plan (le poids cible le plus
+// exigeant). Deux indicateurs distincts, jamais confondus :
+//  - progression RÉELLE = (poids initial − poids actuel) ÷ (poids initial − cible),
+//    à partir des pesées, non plafonnée (dépassement affiché) ;
+//  - déficit CUMULÉ = somme des déficits journaliers connus ÷ (kg à perdre × kcal/kg).
+// Jours de pause dans [from, to) ; une pause en cours court jusqu'à « to ».
+export function pausedDays(plan, from, to) {
+  let n = 0;
+  for (const p of plan.pauses || []) {
+    const a = p.from > from ? p.from : from;
+    const end = p.to || to;
+    const b = end < to ? end : to;
+    if (b > a) n += daysBetween(a, b);
+  }
+  return n;
+}
+
+export function buildObjective(m, today = m.today) {
+  const plan = m.activePlan;
+  if (!m.latest || !m.planAnchor) return null;
+  const targets = planTargets(m, plan).filter((t) => isNum(t.targetWeight));
+  const W0 = m.planAnchor.weight;
+  const start = plan.startDate || m.planAnchor.date;
+  const Wn = m.latest.weight;
+  const kpk = m.settings.kcalPerKg || KCAL_PER_KG_DEFAULT;
+  const o = { plan, start, startWeight: W0, startFrom: m.planAnchor.from, current: Wn, currentDate: m.latest.date, kcalPerKg: kpk };
+  o.paused = (plan.pauses || []).some((p) => !p.to);
+  o.pausedDays = pausedDays(plan, start, today);
+  if (!targets.length) return { ...o, noTarget: true };
+  // Objectif final : la cible la plus éloignée du poids de départ
+  const final = targets.reduce((a, t) => (Math.abs(W0 - t.targetWeight) > Math.abs(W0 - a.targetWeight) ? t : a));
+  const T = final.targetWeight;
+  const dir = W0 >= T ? 1 : -1; // 1 = perte
+  o.final = final; o.target = T; o.dir = dir;
+  o.toLose = W0 - T;
+  o.lost = W0 - Wn;
+  o.progress = Math.abs(o.toLose) > 1e-9 ? (o.lost / o.toLose) * 100 : null;
+  o.remainingKg = (Wn - T) * dir;
+  o.exceededKg = o.remainingKg < 0 ? -o.remainingKg : 0;
+  const reached = m.weighIns.find((e) => e.date >= start && (dir > 0 ? e.weight <= T : e.weight >= T));
+  o.reachedAt = reached ? reached.date : null;
+  o.targets = targets.map((t) => ({ ...t, progress: Math.abs(W0 - t.targetWeight) > 1e-9 ? ((W0 - Wn) / (W0 - t.targetWeight)) * 100 : null }));
+
+  // Déficit cumulé : jours connus seulement (un jour inconnu n'est pas un déficit nul)
+  let sum = 0; let known = 0; let manual = 0; let days = 0;
+  const last = today;
+  for (let d = start; d <= last; d = addDays(d, 1)) {
+    days++;
+    const e = m.byDate.get(d);
+    if (!e) continue;
+    const der = deriveEntry(e, m.settings, m.weightAt(d));
+    if (isNum(der.deficit)) { sum += der.deficit; known++; if (der.deficitSource === 'manual') manual++; }
+  }
+  o.deficit = { sum, known, unknown: Math.max(0, days - known), manual, days };
+  o.deficitNeeded = o.toLose * kpk;
+  o.deficitPct = Math.abs(o.deficitNeeded) > 1e-9 ? (sum / o.deficitNeeded) * 100 : null;
+  o.avgDeficit = known ? sum / known : null;
+  // rythme récent : 14 derniers jours connus
+  const recent = [];
+  for (let d = last; d >= start && recent.length < 14; d = addDays(d, -1)) {
+    const e = m.byDate.get(d);
+    if (!e) continue;
+    const der = deriveEntry(e, m.settings, m.weightAt(d));
+    if (isNum(der.deficit)) recent.push(der.deficit);
+  }
+  o.recentDeficit = recent.length ? mean(recent) : null;
+  o.recentN = recent.length;
+
+  // Masse grasse : seulement si deux mesures comparables (même méthode fiable)
+  const bfs = m.weighIns.filter((e) => isNum(e.bodyFat));
+  const bf0 = [...bfs].reverse().find((e) => e.date <= start) || bfs.find((e) => e.date > start);
+  const bf1 = bfs.length ? bfs[bfs.length - 1] : null;
+  o.fat = { reliable: false };
+  if (bf0 && bf1 && bf1.date > bf0.date) {
+    const fat0 = (bf0.weight * bf0.bodyFat) / 100;
+    const fatNow = (bf1.weight * bf1.bodyFat) / 100;
+    const fatTarget = final.kind === 'bf' ? (T * final.bf) / 100 : fat0 - o.toLose * (1 - m.f);
+    o.fat = { reliable: bfComparable(bf0, bf1), from: bf0, to: bf1, lost: fat0 - fatNow, toLose: fat0 - fatTarget };
+    if (!o.fat.reliable) o.fat.reason = 'Méthodes de mesure différentes ou peu fiables (estimation personnelle / autre).';
+  } else o.fat.reason = bfs.length ? 'Une seule mesure de masse grasse depuis le début.' : 'Aucune mesure de masse grasse.';
+
+  // Calendrier
+  const end = plan.endDate || null;
+  o.end = end;
+  o.elapsed = Math.max(0, daysBetween(start, today) - o.pausedDays);
+  if (end) {
+    o.total = Math.max(1, daysBetween(start, end));
+    o.daysLeft = Math.max(0, daysBetween(today, end));
+    o.timePct = Math.min(100, (o.elapsed / o.total) * 100);
+    // Trajectoire requise (linéaire de W0 à la cible sur la période)
+    o.requiredToday = W0 - o.toLose * Math.min(1, o.elapsed / o.total);
+    o.deficitRequiredTotal = (o.toLose * kpk) / o.total;
+    o.deficitRequired = o.daysLeft > 0 && o.remainingKg > 0 ? (o.remainingKg * kpk) / o.daysLeft : o.remainingKg <= 0 ? 0 : null;
+  }
+  // Plan théorique (simulation du plan, TDEE recalculé) vs réel
+  const planAtLatest = m.planByDate.get(m.latest.date);
+  o.planWeight = planAtLatest ? planAtLatest.weight : null;
+  o.gapToPlan = isNum(o.planWeight) ? Wn - o.planWeight : null;
+  // Avance/retard : date à laquelle le plan théorique atteint le poids actuel
+  if (m.plan.length && o.remainingKg > 0) {
+    const hit = m.plan.find((p) => (dir > 0 ? p.weight <= Wn : p.weight >= Wn));
+    const sim = hit ? null : simulate({ startDate: m.plan[m.plan.length - 1].date, startWeight: m.plan[m.plan.length - 1].weight, endDate: addDays(m.plan[m.plan.length - 1].date, 1095), ...m.pp });
+    const h = hit || (sim || []).find((p) => (dir > 0 ? p.weight <= Wn : p.weight >= Wn));
+    o.aheadDays = h ? daysBetween(m.latest.date, h.date) : null; // > 0 : en avance
+  }
+  // Projections depuis la dernière pesée
+  const planReach = dateToReachWeight({ startDate: m.latest.date, startWeight: Wn, targetWeight: T, ...m.pp });
+  o.planReach = planReach && planReach.date ? planReach.date : null;
+  const rate = isNum(o.recentDeficit) ? o.recentDeficit : o.avgDeficit;
+  o.rate = rate;
+  if (o.remainingKg <= 0) o.realReach = o.reachedAt || m.latest.date;
+  else if (isNum(rate) && rate * dir > 0) {
+    o.realReach = addDays(m.latest.date, Math.ceil((o.remainingKg * kpk) / Math.abs(rate)));
+    const hz = [end, o.realReach].filter(Boolean).sort().pop();
+    o.realSim = simulate({ startDate: m.latest.date, startWeight: Wn, endDate: hz > addDays(m.latest.date, 1095) ? addDays(m.latest.date, 1095) : hz, mode: 'deficit', deficit: rate, height: m.settings.height, age: m.settings.age, sex: m.settings.sex, multiplier: m.pp.multiplier, kcalPerKg: kpk });
+    if (end) { const at = o.realSim.find((p) => p.date === end); o.realAtEnd = at ? at.weight : null; }
+  } else o.realReach = null;
+  if (end && o.realReach) o.realLateBy = daysBetween(end, o.realReach);
+  if (end && o.planReach) o.planLateBy = daysBetween(end, o.planReach);
+  if (o.reachedAt && end) o.reachedEarlyBy = daysBetween(o.reachedAt, end);
+  return o;
 }

@@ -1,6 +1,6 @@
 // Service worker : met en cache toutes les ressources locales pour un
 // fonctionnement 100 % hors ligne. Aucune requête vers un domaine tiers.
-const CACHE = 'compo-v2.1.0';
+const CACHE = 'compo-v2.2.0';
 const ASSETS = [
   './', './index.html', './manifest.webmanifest', './styles.css',
   './app.js', './calc.js', './model.js', './db.js', './charts.js', './discipline.js', './discipline-page.js',

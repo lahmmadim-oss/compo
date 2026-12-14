@@ -223,14 +223,26 @@ export function entryParams(entry, settings) {
 }
 
 // Valeurs dérivées d'une entrée réelle (jamais stockées comme mesures)
-export function deriveEntry(entry, settings) {
+// Valeurs dérivées d'une journée. Point de calcul UNIQUE du TDEE et du déficit :
+//  - TDEE : valeur saisie (ex. montre) sinon estimation Mifflin-St Jeor ×
+//    multiplicateur sur le poids du jour (ou, sans pesée, le poids le plus proche) ;
+//  - déficit : valeur saisie si elle existe (jamais comptée deux fois), sinon
+//    TDEE − apport ; inconnu (null) s'il manque une donnée, jamais 0.
+export function deriveEntry(entry, settings, fallbackWeight = null) {
   const p = entryParams(entry, settings);
-  const b = bmr({ weight: entry.weight, height: p.height, age: p.age, sex: p.sex });
-  const t = b === null ? null : b * p.multiplier;
+  const w = isNum(entry.weight) ? entry.weight : fallbackWeight;
+  const b = bmr({ weight: w, height: p.height, age: p.age, sex: p.sex });
+  const tEst = b === null ? null : b * p.multiplier;
+  const t = isNum(entry.tdee) ? entry.tdee : tEst;
   const fm = fatMassKg(entry.weight, entry.bodyFat);
   const lm = fm === null ? null : entry.weight - fm;
-  const deficit = t !== null && isNum(entry.calories) ? t - entry.calories : null;
-  return { bmr: b, tdee: t, fatKg: fm, leanKg: lm, deficit };
+  let deficit = null; let deficitSource = null;
+  if (isNum(entry.deficit)) { deficit = entry.deficit; deficitSource = 'manual'; }
+  else if (t !== null && isNum(entry.calories)) { deficit = t - entry.calories; deficitSource = isNum(entry.tdee) ? 'tdee' : 'computed'; }
+  return {
+    bmr: b, tdee: t, tdeeEst: tEst, tdeeSource: isNum(entry.tdee) ? 'manual' : tEst !== null ? 'estimated' : null,
+    fatKg: fm, leanKg: lm, deficit, deficitSource,
+  };
 }
 
 // Mesures de MG comparables : même méthode, et différente de « estimation
@@ -260,8 +272,10 @@ export function nearestWeighIn(entries, target, toleranceDays) {
 // l'historique. Ne bloque jamais la saisie.
 export function checkEntry(entry, entries) {
   const w = [];
-  if (!isNum(entry.weight)) w.push('Le poids est obligatoire.');
-  else if (entry.weight < 30 || entry.weight > 300) w.push('Poids hors de la plage plausible (30–300 kg).');
+  if (isNum(entry.weight) && (entry.weight < 30 || entry.weight > 300)) w.push('Poids hors de la plage plausible (30–300 kg).');
+  if (!isNum(entry.weight) && isNum(entry.bodyFat)) w.push('Masse grasse sans poids : la masse grasse en kg ne pourra pas être calculée.');
+  if (isNum(entry.tdee) && (entry.tdee < 800 || entry.tdee > 8000)) w.push('TDEE inhabituel (800–8 000 kcal).');
+  if (isNum(entry.deficit) && (entry.deficit < -4000 || entry.deficit > 4000)) w.push('Déficit inhabituel (−4 000 à 4 000 kcal).');
   if (isNum(entry.bodyFat) && (entry.bodyFat < 2 || entry.bodyFat > 70)) w.push('Masse grasse hors de la plage plausible (2–70 %).');
   if (isNum(entry.bodyFat) && !entry.bfMethod) w.push('Méthode de mesure de la masse grasse non renseignée.');
   if (isNum(entry.calories) && (entry.calories < 0 || entry.calories > 10000)) w.push('Apport calorique inhabituel (0–10 000 kcal).');

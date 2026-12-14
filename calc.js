@@ -132,10 +132,15 @@ export function modelComposition({ weight, lean0, weight0, leanLossFraction = 0 
 // recalculés chaque jour à partir du poids simulé.
 //   opts.kcalForDate(date) -> apport du jour (par défaut opts.kcal)
 //   opts.stopAtWeight : arrête dès que le poids est <= à cette valeur
+//   mode 'deficit' : le déficit (opts.deficit) est constant ; l'apport
+//   correspondant (TDEE - déficit) baisse avec le poids.
+//   mode 'intake' (défaut) : l'apport (opts.kcal) est constant ; le déficit
+//   diminue à mesure que le TDEE baisse.
 export function simulate({
   startDate, startWeight, endDate, maxDays = 3650,
   kcal, kcalForDate, multiplier, height, age, sex = 'male',
   kcalPerKg = KCAL_PER_KG_DEFAULT, stopAtWeight = null,
+  mode = 'intake', deficit = null,
 }) {
   const out = [];
   let w = startWeight;
@@ -144,11 +149,12 @@ export function simulate({
   for (let i = 0; i <= limit; i++) {
     const b = bmr({ weight: w, height, age, sex });
     const t = b * multiplier;
-    const intake = kcalForDate ? kcalForDate(date) : kcal;
-    const deficit = t - intake;
-    out.push({ date, weight: w, bmr: b, tdee: t, kcal: intake, deficit });
+    let intake = kcalForDate ? kcalForDate(date) : null;
+    if (intake === null || intake === undefined) intake = mode === 'deficit' ? t - deficit : kcal;
+    const def = t - intake;
+    out.push({ date, weight: w, bmr: b, tdee: t, kcal: intake, deficit: def });
     if (stopAtWeight !== null && w <= stopAtWeight) break;
-    w = w - deficit / kcalPerKg;
+    w = w - def / kcalPerKg;
     date = addDays(date, 1);
   }
   return out;
@@ -159,8 +165,12 @@ export function simulate({
 export function dateToReachWeight({ startDate, startWeight, targetWeight, ...p }) {
   if (targetWeight === null || targetWeight === undefined) return null;
   if (startWeight <= targetWeight) return { date: startDate, days: 0, alreadyReached: true };
-  const eq = equilibriumWeight({ kcal: p.kcal, height: p.height, age: p.age, sex: p.sex, multiplier: p.multiplier });
-  if (eq >= targetWeight) return { date: null, days: null, unreachable: true, equilibrium: eq };
+  if (p.mode === 'deficit') {
+    if (!(p.deficit > 0)) return { date: null, days: null, unreachable: true, equilibrium: null };
+  } else {
+    const eq = equilibriumWeight({ kcal: p.kcal, height: p.height, age: p.age, sex: p.sex, multiplier: p.multiplier });
+    if (eq >= targetWeight) return { date: null, days: null, unreachable: true, equilibrium: eq };
+  }
   const sim = simulate({ startDate, startWeight, stopAtWeight: targetWeight, maxDays: 3650, ...p });
   const last = sim[sim.length - 1];
   if (last.weight <= targetWeight) {

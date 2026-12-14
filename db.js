@@ -1,6 +1,6 @@
 // Stockage local IndexedDB. Aucune donnée ne quitte l'appareil.
 const DB_NAME = 'compo-tracker';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // v2 : ajout du magasin « stats » (Discipline), données existantes conservées
 let dbp = null;
 
 function open() {
@@ -11,7 +11,9 @@ function open() {
       const db = req.result;
       if (!db.objectStoreNames.contains('entries')) db.createObjectStore('entries', { keyPath: 'date' });
       if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
+      if (!db.objectStoreNames.contains('stats')) db.createObjectStore('stats', { keyPath: 'key' });
     };
+    req.onblocked = () => reject(new Error('Ferme les autres onglets de l’application puis rouvre-la.'));
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -64,15 +66,35 @@ export const db = {
   async setMeta(key, value) {
     return tx(['meta'], 'readwrite', (t) => { t.objectStore('meta').put(value, key); });
   },
-  async replaceAll(entries, settings) {
-    return tx(['entries', 'meta'], 'readwrite', (t) => {
+  // stats : tableau pour remplacer aussi les statistiques Discipline ;
+  // null pour les conserver (ancienne sauvegarde qui n'en contient pas).
+  async replaceAll(entries, settings, stats = null) {
+    return tx(['entries', 'meta', 'stats'], 'readwrite', (t) => {
       const st = t.objectStore('entries');
       st.clear();
       for (const e of entries) st.put(e);
       const meta = t.objectStore('meta');
       meta.put(settings, 'settings');
       meta.put(true, 'seeded');
+      if (Array.isArray(stats)) {
+        const ss = t.objectStore('stats');
+        ss.clear();
+        for (const r of stats) ss.put(r);
+      }
     });
+  },
+  // ---- Discipline : une fiche par jour (AAAA-MM-JJ), semaine (W:lundi) ou mois (M:AAAA-MM)
+  async getStats() {
+    return tx(['stats'], 'readonly', (t) => reqP(t.objectStore('stats').getAll()));
+  },
+  async putStat(rec) {
+    return tx(['stats'], 'readwrite', (t) => { t.objectStore('stats').put(rec); });
+  },
+  async putStats(recs) {
+    return tx(['stats'], 'readwrite', (t) => { const st = t.objectStore('stats'); for (const r of recs) st.put(r); });
+  },
+  async removeStat(key) {
+    return tx(['stats'], 'readwrite', (t) => { t.objectStore('stats').delete(key); });
   },
   async mergeEntries(entries) {
     return tx(['entries'], 'readwrite', (t) => {
@@ -81,8 +103,9 @@ export const db = {
     });
   },
   async clearAll() {
-    return tx(['entries', 'meta'], 'readwrite', (t) => {
+    return tx(['entries', 'meta', 'stats'], 'readwrite', (t) => {
       t.objectStore('entries').clear();
+      t.objectStore('stats').clear();
       t.objectStore('meta').clear();
       t.objectStore('meta').put(true, 'seeded'); // ne pas re-préremplir
     });

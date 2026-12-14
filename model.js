@@ -1,5 +1,6 @@
 // Assemble les données réelles et les calculs (plan, projection, tableau,
 // objectifs, bilans). Pur : aucune écriture, aucune dépendance au DOM.
+import { defaultDiscipline, normalizeDiscipline } from './discipline.js';
 import {
   addDays, daysBetween, simulate, bmr, isNum, mean, sortEntries, deriveEntry,
   leanMassKg, fatMassKg, modelComposition, targetWeightForBF, dateToReachWeight,
@@ -17,6 +18,16 @@ export const DEFAULT_GOALS = [
   { id: 'bf7', bf: 7, extreme: true },
 ];
 
+export const DASHBOARD_SECTIONS = {
+  goals: 'Objectifs du plan',
+  weightChart: 'Courbe de poids',
+  planVsReal: 'Plan et réalité',
+  composition: 'Composition corporelle',
+  energy: 'Énergie et nutrition',
+  evolution: 'Évolution récente',
+  lastEntry: 'Dernière saisie',
+};
+
 export function defaultSettings() {
   return {
     sex: 'male',
@@ -27,46 +38,128 @@ export function defaultSettings() {
     multiplier: 1.5,
     kcalPerKg: KCAL_PER_KG_DEFAULT,
     referenceDate: null,
-    projection: {
-      kcal: 1500,
-      multiplier: 1.5,
-      endDate: '2027-03-31',
-      targetBF: 13,
-      targetWeight: null,
-      bfMode: 'constantLean', // ou 'custom'
-      leanLossPct: 20, // % de la perte de poids issu de la masse maigre (mode custom)
-    },
+    plans: null, // créé par normalizeSettings
+    activePlanId: null,
+    planLog: [],
     goals: DEFAULT_GOALS.map((g) => ({ ...g })),
-    selectedGoal: 'bf13',
     table: { period: 'all', future: true, gaps: true, cols: ['fatKg', 'leanKg', 'tdee', 'kcal', 'deficit'] },
     chartPeriod: '90',
+    theme: 'auto', // 'auto' | 'light' | 'dark'
+    discipline: defaultDiscipline(),
+    dashboard: {
+      sections: Object.keys(DASHBOARD_SECTIONS).map((id) => ({ id, visible: true })),
+      collapsed: {},
+      showMore: false,
+    },
   };
 }
 
-// Fusionne des paramètres partiels avec les valeurs par défaut
+export function newPlanId() {
+  return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+// Paramètres modifiables d'un plan (ce qui est archivé dans son historique)
+export const PLAN_FIELDS = ['name', 'startDate', 'goalType', 'targetWeight', 'targetBF', 'energyMode', 'kcal', 'deficit', 'protein', 'multiplier', 'bfMode', 'leanLossPct', 'endDate'];
+
+export function newPlan(over = {}, today = todayISO()) {
+  const now = new Date().toISOString();
+  return {
+    id: newPlanId(),
+    name: 'Nouveau plan',
+    startDate: today,
+    goalType: 'bf', // 'weight' | 'bf' | 'both'
+    targetWeight: null,
+    targetBF: 13,
+    energyMode: 'deficit', // 'deficit' : déficit fixé ; 'intake' : apport fixé
+    kcal: null,
+    deficit: 500,
+    protein: null,
+    multiplier: 1.5,
+    bfMode: 'constantLean',
+    leanLossPct: 20,
+    endDate: null,
+    archived: false,
+    createdAt: now,
+    updatedAt: now,
+    history: [],
+    ...over,
+  };
+}
+
+// Ancien format (un seul jeu de paramètres « projection ») -> plan
+export function planFromLegacy(proj, settings) {
+  return newPlan({
+    name: 'Plan initial',
+    startDate: settings.referenceDate || todayISO(),
+    goalType: isNum(proj.targetWeight) && isNum(proj.targetBF) ? 'both' : isNum(proj.targetWeight) ? 'weight' : 'bf',
+    targetWeight: isNum(proj.targetWeight) ? proj.targetWeight : null,
+    targetBF: isNum(proj.targetBF) ? proj.targetBF : 13,
+    energyMode: 'intake',
+    kcal: isNum(proj.kcal) ? proj.kcal : 1500,
+    deficit: null,
+    multiplier: isNum(proj.multiplier) ? proj.multiplier : settings.multiplier,
+    bfMode: proj.bfMode || 'constantLean',
+    leanLossPct: isNum(proj.leanLossPct) ? proj.leanLossPct : 20,
+    endDate: proj.endDate || null,
+  });
+}
+
+// Fusionne des paramètres partiels avec les valeurs par défaut et migre
+// l'ancien format sans rien perdre.
 export function normalizeSettings(s) {
   const d = defaultSettings();
   const out = { ...d, ...(s || {}) };
-  out.projection = { ...d.projection, ...((s && s.projection) || {}) };
   out.table = { ...d.table, ...((s && s.table) || {}) };
   if (!Array.isArray(out.goals) || !out.goals.length) out.goals = d.goals;
+  const dash = (s && s.dashboard) || {};
+  out.dashboard = { ...d.dashboard, ...dash, collapsed: { ...(dash.collapsed || {}) } };
+  const known = new Set((dash.sections || []).map((x) => x.id));
+  out.dashboard.sections = [
+    ...(dash.sections || []).filter((x) => DASHBOARD_SECTIONS[x.id]),
+    ...d.dashboard.sections.filter((x) => !known.has(x.id)),
+  ];
+  if (!['auto', 'light', 'dark'].includes(out.theme)) out.theme = 'auto';
+  if (!Array.isArray(out.plans) || !out.plans.length) {
+    out.plans = [s && s.projection ? planFromLegacy(s.projection, out) : newPlan({ name: 'Mon plan', startDate: out.referenceDate || todayISO() })];
+  } else {
+    out.plans = out.plans.map((p) => newPlan(p));
+  }
+  if (!out.plans.some((p) => p.id === out.activePlanId && !p.archived)) {
+    out.activePlanId = (out.plans.find((p) => !p.archived) || out.plans[0]).id;
+  }
+  if (!Array.isArray(out.planLog)) out.planLog = [];
+  delete out.projection;
+  out.discipline = normalizeDiscipline(s && s.discipline);
   return out;
 }
 
-export function leanLossFraction(settings) {
-  const p = settings.projection;
-  return p.bfMode === 'custom' ? (Number(p.leanLossPct) || 0) / 100 : 0;
+export function activePlan(settings) {
+  return settings.plans.find((p) => p.id === settings.activePlanId) || settings.plans[0];
 }
 
-export function projParams(settings) {
+export function leanLossFraction(plan) {
+  return plan.bfMode === 'custom' ? (Number(plan.leanLossPct) || 0) / 100 : 0;
+}
+
+export function projParams(settings, plan = activePlan(settings)) {
   return {
-    kcal: settings.projection.kcal,
-    multiplier: settings.projection.multiplier,
+    mode: plan.energyMode === 'intake' ? 'intake' : 'deficit',
+    kcal: plan.kcal,
+    deficit: plan.deficit,
+    multiplier: plan.multiplier,
     height: settings.height,
     age: settings.age,
     sex: settings.sex,
     kcalPerKg: settings.kcalPerKg || KCAL_PER_KG_DEFAULT,
   };
+}
+
+// Apport et déficit d'un plan pour un poids donné (aujourd'hui)
+export function planEnergyAt(settings, plan, weight) {
+  const pp = projParams(settings, plan);
+  const t = bmr({ weight, height: pp.height, age: pp.age, sex: pp.sex }) * pp.multiplier;
+  if (pp.mode === 'deficit') return { tdee: t, deficit: pp.deficit, kcal: t - pp.deficit };
+  return { tdee: t, kcal: pp.kcal, deficit: t - pp.kcal };
 }
 
 // Choix de la mesure de référence : celle sélectionnée si elle existe,
@@ -80,30 +173,73 @@ export function findReference(entries, settings) {
   return withBF.length ? withBF[withBF.length - 1] : s[s.length - 1];
 }
 
-export function buildModel(entries, settingsIn, today = todayISO()) {
+// Point de départ du plan théorique : poids réel à la date de début (dernière
+// pesée connue à cette date), sinon première pesée après.
+export function planAnchor(weighIns, startDate) {
+  const before = weighIns.filter((e) => e.date <= startDate);
+  if (before.length) return { date: startDate, weight: before[before.length - 1].weight, from: before[before.length - 1].date };
+  const after = weighIns.find((e) => e.date > startDate);
+  return after ? { date: after.date, weight: after.weight, from: after.date } : null;
+}
+
+// Poids cibles d'un plan (objectifs indépendants : poids, MG ou les deux)
+export function planTargets(m, plan = m.activePlan) {
+  const out = [];
+  if ((plan.goalType === 'weight' || plan.goalType === 'both') && isNum(plan.targetWeight)) {
+    out.push({ id: 'plan-weight', kind: 'weight', targetWeight: plan.targetWeight });
+  }
+  if ((plan.goalType === 'bf' || plan.goalType === 'both') && isNum(plan.targetBF)) {
+    const g = { id: 'plan-bf', kind: 'bf', bf: plan.targetBF, extreme: plan.targetBF < 8 };
+    if (m.refLean === null || m.refLean === undefined) g.noLean = true;
+    else {
+      g.targetWeight = targetWeightForBF({ lean0: m.refLean, weight0: m.ref.weight, targetBFPct: plan.targetBF, leanLossFraction: m.f });
+      if (g.targetWeight === null) g.impossible = true;
+    }
+    out.push(g);
+  }
+  return out;
+}
+
+export function buildModel(entries, settingsIn, today = todayISO(), planOverride = null) {
   const settings = normalizeSettings(settingsIn);
+  const plan = planOverride || activePlan(settings);
   const sorted = sortEntries(entries);
   const weighIns = sorted.filter((e) => isNum(e.weight));
   const byDate = new Map(sorted.map((e) => [e.date, e]));
   const ref = findReference(sorted, settings);
   const latest = weighIns.length ? weighIns[weighIns.length - 1] : null;
-  const pp = projParams(settings);
-  const f = leanLossFraction(settings);
-  const endDate = settings.projection.endDate;
+  const pp = projParams(settings, plan);
+  const f = leanLossFraction(plan);
 
-  const m = { settings, today, sorted, weighIns, byDate, ref, latest, pp, f, endDate };
+  const m = { settings, today, sorted, weighIns, byDate, ref, latest, pp, f, activePlan: plan, endDate: null };
   if (!ref) return m;
 
   m.refLean = isNum(ref.bodyFat) ? leanMassKg(ref.weight, ref.bodyFat) : null;
+  m.targets = planTargets(m, plan);
 
-  // Plan théorique : depuis la référence, apport cible constant, TDEE recalculé
-  // chaque jour. Jamais ré-ancré : sert de base de comparaison.
-  const planEnd = [endDate, today, latest.date].filter(Boolean).sort().pop();
-  m.plan = simulate({ startDate: ref.date, startWeight: ref.weight, endDate: planEnd, ...pp });
+  // Horizon : date limite du plan, sinon atteinte de l'objectif le plus bas
+  // (+ 14 j), sinon 6 mois ; jamais plus de 3 ans après la dernière pesée.
+  let endDate = plan.endDate && plan.endDate > latest.date ? plan.endDate : null;
+  if (!endDate) {
+    const tw = m.targets.filter((t) => isNum(t.targetWeight)).map((t) => t.targetWeight);
+    const r = tw.length ? dateToReachWeight({ startDate: latest.date, startWeight: latest.weight, targetWeight: Math.min(...tw), ...pp }) : null;
+    endDate = r && r.date && r.date > latest.date ? addDays(r.date, 14) : addDays(latest.date, 182);
+  }
+  const maxEnd = addDays(latest.date, 1095);
+  if (endDate > maxEnd) endDate = maxEnd;
+  m.endDate = endDate;
+
+  // Plan théorique : depuis la date de début du plan, avec ses paramètres,
+  // TDEE recalculé chaque jour. Jamais ré-ancré : base de comparaison.
+  m.planAnchor = planAnchor(weighIns, plan.startDate || ref.date);
+  const planEnd = [endDate, today, latest.date].sort().pop();
+  m.plan = m.planAnchor && m.planAnchor.date <= planEnd
+    ? simulate({ startDate: m.planAnchor.date, startWeight: m.planAnchor.weight, endDate: planEnd, ...pp })
+    : [];
   m.planByDate = new Map(m.plan.map((p) => [p.date, p]));
 
-  // Projection : depuis la dernière pesée réelle jusqu'à la date de fin.
-  m.projection = endDate && endDate > latest.date
+  // Projection : depuis la dernière pesée réelle jusqu'à l'horizon.
+  m.projection = endDate > latest.date
     ? simulate({ startDate: latest.date, startWeight: latest.weight, endDate, ...pp })
     : [];
   m.projByDate = new Map(m.projection.map((p) => [p.date, p]));
@@ -141,7 +277,7 @@ export function buildTable(m, { period = 'all', future = true, gaps = true } = {
   let anchorSim = null;
   const kcalForDate = (d) => {
     const e = m.byDate.get(d);
-    return e && isNum(e.calories) ? e.calories : m.pp.kcal;
+    return e && isNum(e.calories) ? e.calories : null; // null = apport du plan
   };
   for (let d = first; d <= last; d = addDays(d, 1)) {
     const e = m.byDate.get(d);
@@ -212,25 +348,60 @@ export function buildGoals(m) {
     Object.assign(res, reach(m, res.targetWeight, current));
     goals.push(res);
   }
-  const tw = m.settings.projection.targetWeight;
-  if (isNum(tw)) {
-    const res = { id: 'weight', kind: 'weight', targetWeight: tw };
-    const comp = modelBF(m, m.ref.date, tw);
-    if (comp) { res.bfAtTarget = comp.bfPct; res.fatKg = comp.fat; res.lean = comp.lean; }
-    Object.assign(res, reach(m, tw, current));
-    goals.push(res);
-  }
   return goals;
 }
 
-function reach(m, targetWeight, current) {
+// Objectifs du plan actif, enrichis (poids, date théorique, progression
+// depuis le début du plan).
+export function buildPlanGoals(m, plan = m.activePlan) {
+  if (!m.ref || !m.latest) return [];
+  const from = m.planAnchor ? m.planAnchor.weight : m.ref.weight;
+  return planTargets(m, plan).map((g) => {
+    const res = { ...g };
+    if (!isNum(g.targetWeight)) return res;
+    const comp = modelBF(m, m.ref.date, g.targetWeight);
+    if (comp) { res.bfAtTarget = comp.bfPct; res.fatKg = comp.fat; res.lean = comp.lean; }
+    else if (g.kind === 'bf' && m.refLean !== null) {
+      const c = modelComposition({ weight: g.targetWeight, lean0: m.refLean, weight0: m.ref.weight, leanLossFraction: m.f });
+      res.fatKg = c.fat; res.lean = c.lean;
+    }
+    Object.assign(res, reach(m, g.targetWeight, m.latest.weight, from));
+    return res;
+  });
+}
+
+function reach(m, targetWeight, current, fromWeight = m.ref.weight) {
   const r = dateToReachWeight({ startDate: m.latest.date, startWeight: current, targetWeight, ...m.pp });
-  const out = { reach: r };
+  const out = { reach: r, fromWeight };
   if (r && r.date) out.daysLeft = Math.max(0, daysBetween(m.today, r.date));
-  const span = m.ref.weight - targetWeight;
-  out.progress = span > 0 ? ((m.ref.weight - current) / span) * 100 : current <= targetWeight ? 100 : null;
+  const span = fromWeight - targetWeight;
+  out.progress = span > 0 ? ((fromWeight - current) / span) * 100 : current <= targetWeight ? 100 : null;
   out.remainingKg = current - targetWeight;
+  if (m.activePlan.endDate && r && r.date) out.lateBy = daysBetween(m.activePlan.endDate, r.date);
   return out;
+}
+
+// Comparaison de scénarios : chaque plan est projeté depuis la dernière pesée
+// réelle, sans rien modifier du suivi.
+export function comparePlans(entries, settingsIn, today = todayISO(), ids = null) {
+  const settings = normalizeSettings(settingsIn);
+  const plans = settings.plans.filter((p) => (ids ? ids.includes(p.id) : !p.archived));
+  const models = plans.map((p) => buildModel(entries, settings, today, p));
+  if (!models.length || !models[0].latest) return [];
+  const end = models.map((m) => m.endDate).sort().pop();
+  return models.map((m) => {
+    const plan = m.activePlan;
+    const sim = simulate({ startDate: m.latest.date, startWeight: m.latest.weight, endDate: end, ...m.pp });
+    const goals = buildPlanGoals(m, plan);
+    const energy = planEnergyAt(settings, plan, m.latest.weight);
+    const at = (d) => (sim.find((x) => x.date === d) || null);
+    return {
+      plan, model: m, sim, goals, energy, end,
+      in30: at(addDays(m.latest.date, 30)), in90: at(addDays(m.latest.date, 90)),
+      atDeadline: plan.endDate ? at(plan.endDate) : null,
+      weeklyLoss: sim.length > 7 ? sim[0].weight - sim[7].weight : null,
+    };
+  });
 }
 
 // ------------------------------------------------------- Tableau de bord --
@@ -253,6 +424,9 @@ export function buildDashboard(m) {
   d.totalLoss = m.ref.weight - m.latest.weight;
   d.bmrNow = bmr({ weight: m.latest.weight, height: s.height, age: s.age, sex: s.sex });
   d.tdeeNow = d.bmrNow * s.multiplier;
+  d.plan = m.activePlan;
+  d.planEnergy = planEnergyAt(s, m.activePlan, m.latest.weight);
+  d.protTarget = isNum(m.activePlan.protein) ? m.activePlan.protein : null;
 
   const from7 = addDays(m.today, -6);
   const last7 = m.sorted.filter((e) => e.date >= from7 && e.date <= m.today);
@@ -270,8 +444,7 @@ export function buildDashboard(m) {
     const past = nearestWeighIn(m.weighIns.filter((e) => e.date < m.latest.date), addDays(m.latest.date, -n), tol);
     d['delta' + n] = past ? { value: m.latest.weight - past.weight, from: past } : null;
   }
-  const goals = buildGoals(m);
-  d.goal = goals.find((g) => g.id === s.selectedGoal) || null;
+  d.planGoals = buildPlanGoals(m);
   d.trendNow = m.trendByDate.get(m.latest.date) ?? null;
   return d;
 }
